@@ -8,7 +8,8 @@ from app.main import create_app
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    monkeypatch.delenv("ACCESSTWIN_DB_PASSWORD", raising=False)
     with TestClient(create_app(Settings(log_level="INFO"))) as test_client:
         yield test_client
 
@@ -24,11 +25,15 @@ def test_endpoint(client, path, expected):
     assert client.post(path).status_code == 405
 
 
-def test_no_readiness_claim(client):
-    assert client.get("/ready").status_code == 404
+def test_independent_liveness_without_credentials(client):
+    response = client.get("/ready")
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable"}
+    assert client.get("/health").status_code == 200
 
 
-def test_log_omits_request_data(capsys):
+def test_log_omits_request_data(capsys, monkeypatch):
+    monkeypatch.delenv("ACCESSTWIN_DB_PASSWORD", raising=False)
     marker = "synthetic-private-value"
     # Bind StreamHandler to the test-call stderr stream after fixture setup.
     with TestClient(create_app(Settings(log_level="INFO"))) as client:

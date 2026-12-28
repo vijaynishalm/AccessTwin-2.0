@@ -1,18 +1,39 @@
 """ASGI application entry point."""
 from collections.abc import Awaitable, Callable
 
+from contextlib import asynccontextmanager
+
+from pydantic import ValidationError
 from fastapi import FastAPI, Request, Response
 
 from app.api import health
 from app.api.v1 import router as v1
-from app.core.config import Settings
+from app.core.config import DatabaseSettings, Settings
+from app.core.database import Database, build_engine
 from app.core.logging import response_logger
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    application.state.database = None
+    try:
+        settings = DatabaseSettings()
+    except ValidationError:
+        pass  # Liveness remains available without valid database configuration.
+    else:
+        application.state.database = Database(build_engine(settings))
+    try:
+        yield
+    finally:
+        if application.state.database is not None:
+            application.state.database.engine.dispose()
+            application.state.database = None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings if settings is not None else Settings()
     logger = response_logger(config.log_level)
-    application = FastAPI(title="AccessTwin", version="0.1.0")
+    application = FastAPI(title="AccessTwin", version="0.1.0", lifespan=lifespan)
 
     @application.middleware("http")
     async def log_response(
