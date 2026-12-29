@@ -11,10 +11,12 @@ from app.api.v1 import router as v1
 from app.core.config import DatabaseSettings, Settings
 from app.core.database import Database, build_engine
 from app.core.logging import response_logger
+from app.modules.authentication.verifier import AuthSettings, Verifier
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
+    application.state.verifier = Verifier(AuthSettings())
     application.state.database = None
     try:
         settings = DatabaseSettings()

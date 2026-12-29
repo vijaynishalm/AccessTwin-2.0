@@ -1,5 +1,8 @@
 # AccessTwin backend
 
+See [Keycloak authentication](KEYCLOAK.md) for client setup, trusted realms,
+and verification of the protected GET /api/v1/auth/me endpoint.
+
 ## Local setup (Windows PowerShell)
 
 Use the existing Python 3.12 environment. Tests require no running database.
