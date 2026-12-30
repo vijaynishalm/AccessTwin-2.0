@@ -3,6 +3,7 @@ from alembic import context
 from app.core.config import DatabaseSettings
 from app.core.database import Base, build_engine
 from app.modules.organizations.models import Organization  # register metadata
+from app.modules.identities import models  # register inventory metadata
 
 
 def migrate(**options):

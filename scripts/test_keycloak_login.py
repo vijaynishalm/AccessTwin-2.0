@@ -8,6 +8,7 @@ import json
 import secrets
 import sys
 import webbrowser
+from datetime import datetime
 from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode
 
@@ -162,7 +163,86 @@ def check(label, path, token, expected, validate=None):
     return ok
 
 
-def verify(access, identity, role, other):
+INVENTORY = "/api/v1/organizations"
+TOTALS = {"identities": 11, "clients": 13, "groups": 4, "roles": 49}
+COUNTS = {"humans": 8, "services": 3, "clients": 13, "groups": 4, "roles": 49}
+
+
+def read_inventory(access, own, snapshot, resource, size):
+    """Bound requests by expected counts, including an empty page after the end."""
+    total = TOTALS[resource]
+    rows = {}
+    offset = 0
+
+    def validate(page):
+        items = page["items"]
+        length = min(size, total - offset)
+        if (page["snapshot_id"] != snapshot or not isinstance(items, list)
+                or len(items) != length or page["has_more"] is not (offset + length < total)):
+            return False
+        for row in items:
+            key = row["id"]
+            if (row["organization_id"] != str(own) or row["snapshot_id"] != snapshot
+                    or not isinstance(key, str) or not key.strip() or key in rows):
+                return False
+            client = row["service_client_id"] if resource == "identities" else None
+            if client is not None and (not isinstance(client, str) or not client.strip()):
+                return False
+            rows[key] = client
+        return True
+
+    while True:
+        query = urlencode(dict(snapshot_id=snapshot, offset=offset, limit=size))
+        path = f"{INVENTORY}/{own}/{resource}?{query}"
+        if not check(f"{resource} offset={offset} limit={size}", path, access, 200, validate):
+            return None
+        if offset == total:
+            return rows
+        offset = len(rows)
+
+
+def verify_inventory(access, own, other):
+    if own == other:
+        return False
+    snapshot = None
+
+    def published(page):
+        nonlocal snapshot
+        if (not isinstance(page["items"], list) or len(page["items"]) != 1
+                or type(page["has_more"]) is not bool):
+            return False
+        row = page["items"][0]
+        if row["organization_id"] != str(own) or datetime.fromisoformat(row["published_at"]).tzinfo is None:
+            return False
+        snapshot = str(UUID(row["snapshot_id"]))
+        return all(type(row[k]) is int and row[k] == n for k, n in COUNTS.items())
+
+    status = check("Published snapshot and counts", f"{INVENTORY}/{own}/sync/status?limit=1",
+                   access, 200, published)
+    foreign = [check(f"Other organization {resource}", f"{INVENTORY}/{other}/{resource}",
+                     access, 403) for resource in ("sync/status", *TOTALS)]
+    if not status:
+        return False
+
+    inventory = {}
+    for resource, total in TOTALS.items():
+        first = read_inventory(access, own, snapshot, resource, 8)
+        second = read_inventory(access, own, snapshot, resource, 3)
+        if first is None or second is None or list(first.items()) != list(second.items()):
+            print(f"{resource} pagination FAIL")
+            return False
+        inventory[resource] = first
+        print(f"{resource} total={total} pagination PASS")
+
+    links = [v for v in inventory["identities"].values() if v is not None]
+    humans = len(inventory["identities"]) - len(links)
+    valid = (humans == COUNTS["humans"] and len(links) == len(set(links)) == COUNTS["services"]
+             and set(links) <= inventory["clients"].keys())
+    print(f"Humans={humans} service accounts={len(links)} client links {'PASS' if valid else 'FAIL'}")
+    return valid and all(foreign)
+
+
+def verify(access, identity, role, other, *, inventory=False):
     own = None
 
     def validate(data):
@@ -196,13 +276,15 @@ def verify(access, identity, role, other):
         check("Own approval", f"{ORGS}/{own}/approval", access, approval),
         check("Other organization", f"{ORGS}/{other}/identities", access, 403),
     ])
-    return all(results)
+    return all(results) and (not inventory or verify_inventory(access, own, other))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=EXPECTED, default="security-analyst")
     parser.add_argument("--other-organization", type=UUID, default=uuid4())
+    parser.add_argument("--inventory", action="store_true",
+                        help="Also verify the published Task 012 demo inventory")
     args = parser.parse_args()
     stage = "Browser login or callback"
     try:
@@ -213,7 +295,8 @@ def main():
         stage = "Token exchange"
         access, identity = exchange(code, verifier)
         stage = "Authorization checks"
-        return 0 if verify(access, identity, args.role, args.other_organization) else 1
+        return 0 if verify(access, identity, args.role, args.other_organization,
+                           inventory=args.inventory) else 1
     except (Exception, KeyboardInterrupt):
         print(f"{stage} FAIL")
         return 1
