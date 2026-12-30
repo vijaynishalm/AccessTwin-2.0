@@ -1,94 +1,76 @@
-# AccessTwin 2.0 — Architecture
+# AccessTwin 2.0 architecture
 
-> **Status Note:** This document describes the **approved target architecture** for AccessTwin 2.0. None of the runtime components described below have been implemented yet (Phase 0 covers scaffolding and documentation only).
+This document describes the implementation through Task 013 and the approved direction for later work. [ADR-001 through ADR-008](DECISIONS.md) remain the architectural baseline.
 
----
+## Implemented system
 
-## 1. Architectural Style
-
-AccessTwin 2.0 is designed as a **modular monolith** in Python 3.12 and FastAPI, paired with a React + TypeScript + Vite single-page application and backed by PostgreSQL and Keycloak via Docker Compose.
-
-Choosing a modular monolith provides clear domain boundaries (identity ingestion, digital twin graph, risk analysis, policy/RBAC, remediation, audit logging) without the operational overhead of distributed microservices during local development and research benchmarking.
-
----
-
-## 2. Planned System Context
+AccessTwin runs as a Python 3.12 FastAPI modular monolith. Local development targets Windows 11. The root [Compose configuration](../compose.yaml) runs real Keycloak IAM and one PostgreSQL server. Keycloak and AccessTwin use separate databases and credentials.
 
 ```text
-+-------------------------------------------------------------------+
-|                        Browser (Windows 11)                       |
-|   React + TypeScript + Vite Cybersecurity Dashboard               |
-|   - Collapsible sidebar, top status bar, customizable widgets     |
-|   - Interactive 2D Identity Graph (3D optional in future version) |
-+---------------------------------+---------------------------------+
-                                  | HTTPS / REST (Planned)
-                                  v
-+-------------------------------------------------------------------+
-|                AccessTwin Backend (Modular Monolith)              |
-|                  Python 3.12 + FastAPI                            |
-|  +-----------------+  +--------------------+  +----------------+  |
-|  | Identity & Sync |  | Digital Twin Graph |  | Risk Engine    |  |
-|  | (Human + Svc)   |  | (NetworkX)         |  | (Rules + ML)   |  |
-|  +-----------------+  +--------------------+  +----------------+  |
-|  +-----------------+  +--------------------+  +----------------+  |
-|  | RBAC & Context  |  | Remediation        |  | Audit Log      |  |
-|  | Policies        |  | (Admin-Approved)   |  |                |  |
-|  +-----------------+  +--------------------+  +----------------+  |
-+----------------+---------------------------------+----------------+
-                 |                                 |
-                 | OIDC / Admin API (Planned)      | SQL (Planned)
-                 v                                 v
-+--------------------------------+   +------------------------------+
-|          Keycloak IAM          |   |      PostgreSQL Server       |
-|  - Separate realm per org      |   |  - DB 1: keycloak            |
-|  - Human & service accounts    |   |  - DB 2: accesstwin          |
-+----------------+---------------+   |  - Separate credentials/DB   |
-                 |                   +--------------+---------------+
-                 +----------------------------------+
+Browser helper -- OIDC authorization code + PKCE --> Keycloak
+Browser helper -- bearer access token --> FastAPI
+FastAPI -- organization-scoped reads --> AccessTwin database
+
+Manual sync CLI -- read-only Admin REST requests --> Keycloak
+Manual sync CLI -- snapshot publication --> AccessTwin database
+Keycloak -- private persistence --> Keycloak database
 ```
 
----
+Keycloak owns its database. The synchronization CLI reads the Admin REST API and writes only to the AccessTwin database. The API and CLI share SQLAlchemy models. Alembic manages the AccessTwin schema.
 
-## 3. Core Planned Components
+## Trust boundaries
 
-### 3.1 Identity Provider (Keycloak)
-- **Real Keycloak IAM** running locally in Docker Compose.
-- **Multi-organization isolation:** Separate Keycloak **realm per organization**.
-- Supports both **human identities** and **non-human service accounts** (e.g., OAuth2/OIDC clients, service account users, roles, and group memberships).
+- **Provisioning** uses a separate [demo setup script](../scripts/TASK_007.md) to create human users, service accounts, application clients and access assignments. This is an administrative operation.
+- **Authentication** validates signed Keycloak access JWTs using issuer-specific keys. The browser helper uses authorization code flow with PKCE and state validation.
+- **Authorization** maps the verified issuer's realm to a registered organization UUID. The existing RBAC dependency checks the requested organization and `identities.view` before inventory or graph reads. Platform administration is a separate permission boundary.
+- **Synchronization** uses client credentials for the dedicated `accesstwin-sync` service account. Its realm-management grants are limited to viewing users, clients and the realm. The connector currently targets `accesstwin-demo-tech`. The approved design assigns a separate realm to each organization.
 
-### 3.2 Data Layer (PostgreSQL)
-- **One PostgreSQL server** shared by the local stack, configured with:
-  - A dedicated database and credentials for **Keycloak**.
-  - A dedicated database and credentials for **AccessTwin**.
-- Credentials will be supplied via local `.env` files (excluded from Git), with `.env.example` providing non-secret templates in a later phase.
+See [authentication](../backend/KEYCLOAK.md), [authorization](../backend/AUTHORIZATION.md) and [synchronization setup](../backend/IDENTITY_SYNC.md) for configuration and verification details.
 
-### 3.3 Backend Modules (Python 3.12 + FastAPI)
-Planned internal modules inside `backend/`:
-1. **IAM Connector & Sync:** Synchronizes realms, users, service accounts, roles, groups, and entitlements from Keycloak into AccessTwin's digital twin model.
-2. **Digital Twin Graph:** Models identities, roles, permissions, and resources as a graph using `networkx`.
-3. **Hybrid Risk Analysis Engine:**
-   - **Rule-Based Analyzer:** Deterministic checks for excessive privileges, dormant accounts, separation-of-duties (SoD) conflicts, and policy violations.
-   - **ML Risk Scorer:** Anomaly and risk scoring using `scikit-learn`, `pandas`, and `numpy`.
-   - **Graph-Based Analyzer:** Centrality, blast-radius, and privilege-escalation path analysis using `networkx`.
-   - **Evidence Generator:** Produces human-readable, evidence-based explanations for every flagged risk.
-4. **RBAC & Contextual Risk Policies:** Evaluates role assignments alongside contextual signals (e.g., account type, realm, risk score, entitlement sensitivity).
-5. **Remediation Workflow:** Proposes least-privilege or containment actions; requires **explicit administrator approval** before executing changes against Keycloak.
-6. **Audit Logging:** Immutable append-only audit trail recording risk detections, policy evaluations, administrator approvals/rejections, and remediation actions.
+## Snapshot lifecycle
 
-### 3.4 Frontend Dashboard (React + TypeScript + Vite)
-Planned UI inside `frontend/`:
-- **Dark cybersecurity aesthetic** optimized for SOC/IAM analysts.
-- **Layout:** Collapsible navigation sidebar, top status bar, and customizable dashboard widgets.
-- **Interactive 2D Identity Graph:** Visualizes human/service-account relationships, roles, and risk paths (with optional 3D exploration deferred to a future version).
-- **Evidence & Remediation Views:** Displays risk breakdowns, contributing evidence, and administrator approval queues.
+1. The manual CLI takes a per-organization PostgreSQL advisory lock and checks the registered realm before collection.
+2. It retrieves human and machine identities, clients, nested groups, realm and client roles, memberships, role mappings and composites. Direct and inherited grants are recorded independently. An identity can hold the same role both ways.
+3. It compares two projected reads, checks counts and references, and guards against unexpected removals. Keycloak does not provide an atomic realm-wide read, so matching projections cannot rule out all source omissions.
+4. A successful transaction publishes a new snapshot. Failure rolls back the inserts and preserves previous versions. A dry run performs validation without publishing.
+5. Composite keys and foreign keys include both organization and snapshot UUIDs. Human labels default to identifiers, with explicit fictional demo username opt-in. Machine labels use public client identifiers.
 
-### 3.5 Research & Benchmarking (`experiments/` & `datasets/`)
-- Reproducible experiment scripts for evaluating rule-based, ML, and graph-based risk models.
-- Local datasets and trained model artifacts are excluded from Git via `.gitignore`.
+## Protected read path
 
----
+All routes below are GET requests under `/api/v1/organizations/{organization_id}`.
 
-## 4. Non-Functional Principles
-- **Zero mandatory paid services or APIs:** Everything runs locally using open-source software.
-- **Windows 11 first-class local development:** Scripts and Docker Compose configurations will account for Windows 11 paths, line endings, and Docker Desktop behavior.
-- **Security by default:** No hardcoded secrets, credentials, or API keys in source control.
+| Route | Behavior |
+| --- | --- |
+| `/sync/status` | Paginated successful snapshot history, newest first |
+| `/identities`, `/clients`, `/groups`, `/roles` | Paginated inventory from one published snapshot |
+| `/graph` | Complete bounded graph with snapshot metadata, nodes, edges and metrics |
+
+The inventory and graph routes accept an optional `snapshot_id`. The default is the latest successful publication. Every graph query uses the authorized organization UUID and the selected snapshot UUID. A missing or inaccessible snapshot returns HTTP 404 on the graph route.
+
+The graph module builds a NetworkX `MultiDiGraph` in memory. Type-qualified IDs distinguish humans, machines, groups, roles and clients. Directed edges preserve membership, group hierarchy, direct and inherited role grants, group grants, role composition, client ownership and service-account association.
+
+Separate edges retain parallel direct and inherited grants. The API reports degree, in-degree, out-degree, weak components and counts by node and relationship type. It rejects graphs above 5,000 nodes or 20,000 edges without truncation. The [graph contract](../backend/GRAPH.md) documents ordering, evidence and failure responses.
+
+Graph reachability alone cannot establish runtime access. A stored inherited flag records an effective grant in the collected model and may have multiple possible explanations.
+
+## Verification through Task 013
+
+The regression baseline is **119 passing automated tests** (95 backend and 24 script tests). Coverage includes JWT and tenant checks, snapshot rollback, graph relationships, metrics and deterministic serialization. Live synchronization separately verified 8 humans, 3 machines, 13 clients, 4 groups and 49 roles in the demo realm.
+
+## Approved future components
+
+| Area | Planned capabilities |
+| --- | --- |
+| Hybrid risk analysis | Deterministic rules, scikit-learn, pandas and NumPy scoring, NetworkX path analysis and evidence-based explanations |
+| Contextual policies | Evaluate identity type, realm, sensitivity and supported risk signals alongside RBAC |
+| Dashboard | React, TypeScript and Vite with a dark theme, collapsible navigation, status bar, customizable widgets and interactive 2D graph. Optional 3D exploration comes later. |
+| Governance | Explicit administrator approval before remediation changes Keycloak, with append-only auditing of findings, policy decisions, approvals, rejections and actions |
+| Research | Reproducible local experiments and benchmarks. Keep sensitive datasets and trained model artifacts out of Git. |
+
+The local-first architecture requires no paid services or APIs. Keep secrets outside source control.
+
+## Proposed research boundary
+
+Evidence-verified counterfactual identity analysis would start from a fixed snapshot and simulate candidate changes in isolation. For example, removing a direct grant might leave the same role available through a group. A simulation would need to recompute inherited access and check both the unwanted grant and documented business requirements.
+
+Minimum-change remediation would compare only candidates that satisfy both conditions. Independent access checks would test the predictions and identify gaps in the available evidence. These capabilities remain research proposals. Any eventual execution would require administrator approval and a separate authorized write path. See the [roadmap](ROADMAP.md) for proposed evaluation metrics.

@@ -1,84 +1,48 @@
 # AccessTwin 2.0
 
-**Enterprise Identity Digital Twin and Risk Intelligence Platform**
+AccessTwin models human and machine access in Keycloak. It stores organization-scoped identity snapshots in PostgreSQL and builds a directed graph from a selected snapshot. An analyst can inspect how a role was assigned and distinguish a direct grant from an inherited one.
 
-> **Project Status:** Phase 0 (Repository Scaffolding and Documentation) is complete. Backend, frontend, infrastructure containers, and ML/graph pipelines are **planned** and not yet implemented.
+**Through Task 013**, the backend, identity synchronization and graph API are implemented. The dashboard, risk scoring and remediation workflows are planned.
 
----
+## What works today
 
-## Overview
-
-AccessTwin 2.0 is an enterprise identity digital twin and risk intelligence platform designed to model, analyze, and govern both **human identities** and **non-human service accounts** across multi-organization IAM environments.
-
-It combines real identity provider integration (Keycloak with per-organization realms), contextual RBAC risk policies, and a hybrid risk engine (rule-based, machine learning, and graph-based analysis) with evidence-based explanations, administrator-approved remediation, and full audit logging.
-
----
-
-## Approved Architecture Summary
-
-| Layer | Planned Technology / Design |
+| Area | Implemented behavior |
 | --- | --- |
-| **Backend** | Modular monolith using Python 3.12 and FastAPI |
-| **Frontend** | React, TypeScript, and Vite (dark cybersecurity dashboard, collapsible sidebar, top status bar, customizable widgets) |
-| **Identity Provider (IAM)** | Real Keycloak instance with separate realms per organization |
-| **Database** | Single PostgreSQL server with separate databases and credentials for Keycloak and AccessTwin |
-| **Local Infrastructure** | Docker Compose (targeted for local development on Windows 11) |
-| **Identity Scope** | Human identities and non-human service accounts |
-| **Access Control** | RBAC with contextual risk policies |
-| **Risk Analysis Engine** | Hybrid rule-based, ML (`scikit-learn`, `pandas`, `numpy`), and graph-based (`networkx`) |
-| **Visualization** | Interactive 2D identity graph (optional 3D exploration planned for a future version) |
-| **Governance** | Evidence-based risk explanations, administrator-approved remediation, and audit logging |
-| **Research** | Reproducible experiments and benchmarking |
-| **External Services** | No mandatory paid services or APIs |
+| Local infrastructure | [Docker Compose](compose.yaml) runs Keycloak and one PostgreSQL server with separate databases and credentials for Keycloak and AccessTwin. |
+| Application | A Python 3.12 FastAPI modular monolith uses SQLAlchemy sessions and Alembic migrations. |
+| Identity and access | A provisioning script creates demo human accounts and machine identities. The API validates Keycloak JWTs and enforces organization-aware role-based access control (RBAC). |
+| Inventory | A manually invoked, read-only Keycloak connector collects identities, clients, groups, roles and relationships. Each successful publication preserves earlier snapshots. |
+| Graph | NetworkX builds a directed multigraph with relationship evidence, degree counts and weakly connected components. |
 
----
+## Inspect a snapshot
 
-## Repository Structure
+The protected read APIs share the prefix `/api/v1/organizations/{organization_id}` and require `identities.view` for that organization.
 
-```text
-accesstwin-2.0/
-├── backend/                 # Planned: Python 3.12 / FastAPI modular monolith
-├── frontend/                # Planned: React / TypeScript / Vite dashboard
-├── infrastructure/          # Planned: Docker Compose and local infra configs
-│   └── keycloak/            # Planned: Keycloak realm templates and config
-├── datasets/                # Local datasets (excluded from Git; .gitkeep tracked)
-├── experiments/             # Planned: Reproducible ML/graph benchmarking scripts
-├── scripts/                 # Planned: Developer & Windows 11 setup utilities
-├── docs/                    # Architecture, roadmap, and decision records
-│   ├── ARCHITECTURE.md
-│   ├── ROADMAP.md
-│   └── DECISIONS.md
-├── .gitignore
-└── README.md
-```
+1. Read `GET /sync/status` to find a published snapshot.
+2. Browse `/identities`, `/groups`, `/roles` and `/clients` with pagination.
+3. Read `GET /graph` for the corresponding nodes, edges and metrics.
 
----
+Pass the same `snapshot_id` query parameter to the inventory and graph requests to keep the results comparable across new publications. Omitting it selects the latest publication.
 
-## Current Status vs. Planned Work
+## Verification through Task 013
 
-### Completed (Phase 0)
-- Initial repository directory structure with `.gitkeep` placeholders.
-- `.gitignore` configured for Python, Node/Vite, local databases, logs, IDEs, secrets, datasets, and model artifacts (while keeping `.env.example` trackable).
-- Foundational documentation:
-  - [Architecture Overview](docs/ARCHITECTURE.md)
-  - [Implementation Roadmap](docs/ROADMAP.md)
-  - [Architecture Decision Records](docs/DECISIONS.md)
+- **Automated tests** — 119 passed, comprising 95 backend tests and 24 script tests. These include offline checks for tenant isolation, snapshot consistency, graph construction and deterministic responses.
+- **Live demo inventory** — The verified Keycloak synchronization recorded 8 humans, 3 service accounts, 13 clients, 4 groups and 49 roles. These counts imply 77 graph nodes. The [browser verification helper](scripts/test_keycloak_login.py) supports a separate live check with `--graph`.
 
-### Planned (Not Yet Implemented)
-- Docker Compose setup for PostgreSQL and Keycloak.
-- FastAPI modular monolith backend, database migrations, and Keycloak sync/auth.
-- Hybrid risk engine (rules, ML scoring, NetworkX graph analysis).
-- React + TypeScript + Vite cybersecurity dashboard and 2D identity graph.
-- Remediation workflow, audit logging, and research benchmarking suite.
+## Development guides
 
----
+Local development targets Windows 11 with Git, Docker Desktop with Compose and Python 3.12. No paid service is required.
 
-## Local Development Prerequisites (Planned)
+| Guide | Purpose |
+| --- | --- |
+| [Backend setup](backend/README.md) | Local environment, persistence and migrations |
+| [Keycloak](backend/KEYCLOAK.md) and [demo provisioning](scripts/TASK_007.md) | Realm setup, human users and service accounts |
+| [Authorization](backend/AUTHORIZATION.md) | Organization onboarding, permissions and browser login |
+| [Identity synchronization](backend/IDENTITY_SYNC.md) | Read-only service account, dry runs and historical inventory |
+| [Graph API](backend/GRAPH.md) | Graph contract, size limits and offline tests |
 
-Future phases will target local development on **Windows 11** using:
-- Git
-- Docker Desktop (with Docker Compose)
-- Python 3.12
-- Node.js (LTS) & npm/pnpm
+## Future research
 
-No dependencies, containers, or application code are included in Phase 0.
+A proposed direction is **evidence-verified counterfactual identity analysis**. If an administrator removed a grant, would the unwanted access disappear through every supported path? Would the user or service still have the access required for its work? The proposed research would compare candidate changes against both conditions and evaluate minimum-change remediation.
+
+See the [architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md) and [approved decisions](docs/DECISIONS.md) for the implementation boundaries and future work.
