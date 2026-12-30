@@ -13,6 +13,11 @@ from datetime import datetime
 from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode
 
+if __package__:
+    from .risk_verification import unique_fields, validate_assessment
+else:
+    from risk_verification import unique_fields, validate_assessment
+
 ISSUER = "http://localhost:8080/realms/accesstwin-demo-tech/protocol/openid-connect"
 CLIENT = "accesstwin-frontend"
 CALLBACK = "/auth/callback"
@@ -287,7 +292,34 @@ def validate_graph(data, own, snapshot, published_at, inventory):
     return True
 
 
-def verify_graph(access, own, other, snapshot, published_at, inventory):
+def verify_risks(access, own, other, snapshot, graph, id_token):
+    if own == other:
+        return False
+    path = f"{INVENTORY}/{own}/risks?" + urlencode({"snapshot_id": snapshot})
+    first = None
+
+    def validate(body):
+        nonlocal first
+        counts = validate_assessment(body, graph, own, snapshot, (access, id_token))
+        first = body
+        print(f"Findings={sum(counts.values())} high={counts['high']} "
+              f"medium={counts['medium']} low={counts['low']}")
+        return True
+
+    def denial(message):
+        return lambda body: json.loads(body, object_pairs_hook=unique_fields) == {"detail": message}
+
+    options = dict(raw=True, limit=8 * 1024 * 1024)
+    valid = check("Risk policy, snapshot and graph evidence", path, access, 200, validate, **options)
+    repeat = valid and check("Risk deterministic replay", path, access, 200,
+                             lambda body: body == first, **options)
+    missing = check("Unauthenticated risks", path, None, 401, denial("Unauthorized"), raw=True)
+    denied = check("Other organization risks", f"{INVENTORY}/{other}/risks", access, 403,
+                   denial("Forbidden"), raw=True)
+    return repeat and missing and denied
+
+
+def verify_graph(access, own, other, snapshot, published_at, inventory, *, risk_id_token=None):
     if own == other:
         return False
     path = f"{INVENTORY}/{own}/graph?" + urlencode({"snapshot_id": snapshot})
@@ -295,7 +327,8 @@ def verify_graph(access, own, other, snapshot, published_at, inventory):
 
     def validate(body):
         nonlocal first
-        if not validate_graph(json.loads(body), own, snapshot, published_at, inventory):
+        if not validate_graph(json.loads(body, object_pairs_hook=unique_fields),
+                              own, snapshot, published_at, inventory):
             return False
         first = body
         return True
@@ -305,10 +338,13 @@ def verify_graph(access, own, other, snapshot, published_at, inventory):
     repeat = valid and check("Graph deterministic replay", path, access, 200,
                              lambda body: body == first, **options)
     denied = check("Other organization graph", f"{INVENTORY}/{other}/graph", access, 403)
-    return repeat and denied
+    if not repeat or not denied:
+        return False
+    return risk_id_token is None or verify_risks(
+        access, own, other, snapshot, json.loads(first), risk_id_token)
 
 
-def verify_inventory(access, own, other, *, graph=False):
+def verify_inventory(access, own, other, *, graph=False, risk_id_token=None):
     if own == other:
         return False
     snapshot = None
@@ -350,10 +386,11 @@ def verify_inventory(access, own, other, *, graph=False):
     print(f"Humans={humans} service accounts={len(links)} client links {'PASS' if valid else 'FAIL'}")
     if not valid or not all(foreign):
         return False
-    return not graph or verify_graph(access, own, other, snapshot, published_at, inventory)
+    return not graph or verify_graph(access, own, other, snapshot, published_at, inventory,
+                                     risk_id_token=risk_id_token)
 
 
-def verify(access, identity, role, other, *, inventory=False, graph=False):
+def verify(access, identity, role, other, *, inventory=False, graph=False, risks=False):
     own = None
 
     def validate(data):
@@ -389,6 +426,8 @@ def verify(access, identity, role, other, *, inventory=False, graph=False):
     ])
     if not all(results):
         return False
+    if risks:
+        return verify_inventory(access, own, other, graph=True, risk_id_token=identity)
     return not (inventory or graph) or verify_inventory(access, own, other, graph=graph)
 
 
@@ -400,6 +439,8 @@ def main():
                         help="Also verify the published Task 012 demo inventory")
     parser.add_argument("--graph", action="store_true",
                         help="Verify the Task 013 demo graph (includes --inventory)")
+    parser.add_argument("--risks", action="store_true",
+                        help="Verify Task 014 policy 014.1 (includes --graph and --inventory)")
     args = parser.parse_args()
     stage = "Browser login or callback"
     try:
@@ -411,7 +452,7 @@ def main():
         access, identity = exchange(code, verifier)
         stage = "Authorization checks"
         return 0 if verify(access, identity, args.role, args.other_organization,
-                           inventory=args.inventory, graph=args.graph) else 1
+                           inventory=args.inventory, graph=args.graph, risks=args.risks) else 1
     except (Exception, KeyboardInterrupt):
         print(f"{stage} FAIL")
         return 1

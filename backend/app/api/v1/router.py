@@ -6,12 +6,14 @@ from app.modules.authentication.api import router as auth_router
 from app.modules.authentication.authorization import router as authorization_router
 from app.modules.identities.api import router as inventory_router
 from app.modules.graph_analysis.api import router as graph_router
+from app.modules.risk_analysis.api import router as risk_router
 
 router = APIRouter(prefix="/api/v1")
 router.include_router(auth_router)
 router.include_router(authorization_router)
 router.include_router(inventory_router)
 router.include_router(graph_router)
+router.include_router(risk_router)
 
 
 class ApiStatus(BaseModel):

@@ -38,6 +38,9 @@ class Projection:
     snapshot: m.Snapshot
     nodes: dict[str, dict] = field(default_factory=dict)
     edges: set[tuple[str, str, str]] = field(default_factory=set)
+    # Exact policy keys must never be inferred from sanitized presentation labels.
+    # Kept separate from public graph attributes and excluded from repr.
+    resource_names: dict[str, str] = field(default_factory=dict, repr=False)
 
     def node(self, kind, row, label, **attributes):
         if len(self.nodes) >= MAX_NODES:
@@ -47,6 +50,10 @@ class Projection:
         key = f"{kind}:{row.id}"
         if key in self.nodes:
             raise InvalidSnapshot
+        if kind in ("role", "client"):
+            if not label or not label.strip() or not label.isprintable() or len(label) > 255:
+                raise InvalidSnapshot
+            self.resource_names[key] = label
         # Only use short display text from projected fields. Never serialize ORM rows.
         if (not label or len(label) > 255 or not label.isprintable() or "@" in label
                 or (kind == "human" and label != row.id

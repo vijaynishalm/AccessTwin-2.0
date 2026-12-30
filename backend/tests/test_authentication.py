@@ -188,6 +188,27 @@ def credentials(keys, *roles, **overrides):
     return {"Authorization": "Bearer " + signed(keys, **claims)}
 
 
+def test_risk_endpoint_authorization(tenant, keys):
+    from app.core.database import Base
+    from app.modules.identities.models import Snapshot
+
+    path = f"/api/v1/organizations/{OWN}/risks"
+    db = tenant.app.state.database
+    Base.metadata.create_all(db.engine)
+    headers = credentials(keys, "auditor")
+    assert tenant.get(path).status_code == 401
+    assert tenant.get(path, headers=credentials(keys, "unknown")).status_code == 403
+    assert tenant.get(path.replace(str(OWN), str(OTHER)), headers=headers).status_code == 403
+    assert tenant.get(path, headers=headers).status_code == 404
+    with db.sessions.begin() as session:
+        session.add(Snapshot(organization_id=OWN, snapshot_id=UUID(int=8),
+                             humans=0, services=0, clients=0, groups=0, roles=0))
+    result = tenant.get(path, headers=headers)
+    assert result.status_code == 200
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json()["findings"] == []
+
+
 @pytest.mark.parametrize("role,expected,status", [
     ("organization-admin", ADMIN, 204),
     ("security-analyst", ANALYZE, 403),
