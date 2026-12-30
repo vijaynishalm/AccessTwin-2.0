@@ -7,8 +7,10 @@ import anyio
 import httpx
 import jwt
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .policy import Role, application_roles
 
 Realm = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")]
 
@@ -22,12 +24,20 @@ class AuthSettings(BaseSettings):
         pattern=r"^(http://(localhost|127\.0\.0\.1)|https://[a-zA-Z0-9.-]+)(:[0-9]{1,5})?$",
     )
     realms: tuple[Realm, ...] = Field(default=("accesstwin-demo-tech",), min_length=1, max_length=32)
+    platform_realm: Realm | None = None
     audience: Realm = "accesstwin-api"
     ttl_seconds: int = Field(default=300, ge=30, le=3600)
     timeout_seconds: float = Field(default=3, gt=0, le=10)
 
+    @model_validator(mode="after")
+    def separate_authorities(self):
+        if self.platform_realm in self.realms:
+            raise ValueError("Platform and organization realms must be separate")
+        return self
 
-class Identity(BaseModel):
+
+class Identity(BaseModel, frozen=True):
+    roles: frozenset[Role] = Field(default_factory=frozenset, exclude=True)
     iss: str
     sub: str
 
@@ -119,6 +129,10 @@ class Verifier:
     def __init__(self, settings: AuthSettings):
         self.audience = settings.audience
         self.realms = {}
+        self.platform_issuer = None
+        if settings.platform_realm:
+            self.platform_issuer = f"{settings.base_url}/realms/{settings.platform_realm}"
+            self.realms[self.platform_issuer] = RealmKeys(self.platform_issuer, settings)
         for realm in settings.realms:
             issuer = f"{settings.base_url}/realms/{realm}"
             self.realms[issuer] = RealmKeys(issuer, settings)
@@ -144,4 +158,4 @@ class Verifier:
             raise jwt.InvalidTokenError
         if any(type(claims[k]) is not int for k in ("iat", "exp", "nbf") if k in claims):
             raise jwt.InvalidTokenError
-        return Identity(iss=issuer, sub=claims["sub"])
+        return Identity(iss=issuer, sub=claims["sub"], roles=application_roles(claims))

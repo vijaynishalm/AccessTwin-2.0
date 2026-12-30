@@ -1,5 +1,6 @@
 import json
 import time
+from uuid import UUID
 
 import httpx
 import jwt
@@ -7,6 +8,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
+
+from app.core.database import Database
+from app.modules.organizations.models import Organization
 from app.main import create_app
 from app.modules.authentication import verifier
 
@@ -151,3 +157,119 @@ def test_key_url_header_rejected(client, keys, provider):
                        headers={"kid": "0", "jku": "https://invalid.invalid/keys"})
     assert call(client, token).status_code == 401
     assert not provider["calls"]
+
+
+PERMISSIONS = "/api/v1/auth/permissions"
+GLOBAL = "/api/v1/auth/verify/organizations"
+OWN = UUID(int=1)
+OTHER = UUID(int=2)
+APPROVAL = f"{GLOBAL}/{OWN}/approval"
+READ = {"identities.view", "risks.view", "audit.view"}
+ANALYZE = READ | {"risks.investigate", "simulations.run", "remediation.recommend"}
+ADMIN = ANALYZE | {"resources.manage", "remediation.approve"}
+
+
+@pytest.fixture
+def tenant(client):
+    engine = create_engine("sqlite://", poolclass=StaticPool,
+                           connect_args={"check_same_thread": False})
+    Organization.__table__.create(engine)
+    db = Database(engine)
+    with db.sessions.begin() as session:
+        for org_id, name in [(OWN, "accesstwin-demo-tech"), (OTHER, "other")]:
+            session.add(Organization(id=org_id, name=name, slug=name, keycloak_realm=name))
+    client.app.state.database = db
+    return client
+
+
+def credentials(keys, *roles, **overrides):
+    claims = dict(azp="accesstwin-frontend", resource_access={"accesstwin-api": {"roles": roles}})
+    claims.update(overrides)
+    return {"Authorization": "Bearer " + signed(keys, **claims)}
+
+
+@pytest.mark.parametrize("role,expected,status", [
+    ("organization-admin", ADMIN, 204),
+    ("security-analyst", ANALYZE, 403),
+    ("auditor", READ, 403),
+    ("platform-admin", set(), 403),
+    ("unknown", set(), 403),
+])
+def test_permissions(tenant, keys, role, expected, status):
+    headers = credentials(keys, role)
+    response = tenant.get(PERMISSIONS, headers=headers)
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"organization_id": str(OWN), "permissions": sorted(expected)}
+    read_status = 204 if expected else 403
+    assert tenant.get(f"{GLOBAL}/{OWN}/identities", headers=headers).status_code == read_status
+    assert tenant.get(f"{GLOBAL}/{OTHER}/identities", headers=headers).status_code == 403
+    assert tenant.get(APPROVAL, headers=headers).status_code == status
+    assert tenant.get(GLOBAL, headers=headers).status_code == 403
+    assert tenant.get(PATH, headers=headers).json() == {"iss": ISS, "sub": "alice"}
+
+
+@pytest.mark.parametrize("changes", [
+    {"resource_access": None, "realm_access": {"roles": ["organization-admin"]}},
+    {"resource_access": {"other": {"roles": ["organization-admin"]}}},
+    {"resource_access": {"accesstwin-api": {"roles": "organization-admin"}}},
+    {"resource_access": {"accesstwin-api": {"roles": ["organization-admin", 1]}}},
+    {"resource_access": {"accesstwin-api": {"roles": ["organization-admin", "root"]}}},
+    {"azp": "other"},
+    {"azp": None},
+])
+def test_invalid_grants(tenant, keys, changes):
+    headers = credentials(keys, "organization-admin", **changes)
+    assert tenant.get(PERMISSIONS, headers=headers).json()["permissions"] == []
+    assert tenant.get(APPROVAL, headers=headers).status_code == 403
+
+
+def test_cross_organization_and_mapping_removal(tenant, keys):
+    headers = credentials(keys, "organization-admin", organization_id=str(OTHER))
+    headers["X-Organization-ID"] = str(OTHER)
+    assert tenant.get(f"{GLOBAL}/{OTHER}/approval", headers=headers).status_code == 403
+    assert tenant.get(APPROVAL, headers=headers).status_code == 204
+    with tenant.app.state.database.sessions.begin() as session:
+        session.delete(session.get(Organization, OWN))
+    assert tenant.get(APPROVAL, headers=headers).status_code == 403
+    assert tenant.get(PERMISSIONS, headers=headers).status_code == 403
+
+
+def test_forged_and_missing_credentials(tenant, keys):
+    parts = signed(keys).split(".")
+    parts[1] = credentials(keys, "organization-admin")["Authorization"].split(".")[1]
+    forged = {"Authorization": "Bearer " + ".".join(parts)}
+    for path in (PERMISSIONS, GLOBAL, APPROVAL):
+        assert tenant.get(path).status_code == 401
+        assert tenant.get(path, headers=forged).status_code == 401
+
+
+def test_empty_and_combined_roles(tenant, keys):
+    assert tenant.get(APPROVAL, headers=credentials(keys)).status_code == 403
+    headers = credentials(keys, "auditor", "security-analyst", "platform-admin")
+    assert tenant.get(PERMISSIONS, headers=headers).json()["permissions"] == sorted(ANALYZE)
+    assert tenant.get(GLOBAL, headers=headers).status_code == 403
+
+
+def test_platform_authority(tenant, keys):
+    # Use the mock provider realm as a separate platform realm, initially in conflict.
+    tenant.app.state.verifier = verifier.Verifier(verifier.AuthSettings(
+        realms=("other",), platform_realm="accesstwin-demo-tech"))
+    headers = credentials(keys, "platform-admin", "organization-admin")
+    assert tenant.get(GLOBAL, headers=headers).status_code == 403
+    with tenant.app.state.database.sessions.begin() as session:
+        session.delete(session.get(Organization, OWN))
+    assert tenant.get(GLOBAL, headers=headers).status_code == 204
+    assert tenant.get(PERMISSIONS, headers=headers).json() == {
+        "organization_id": None, "permissions": ["organizations.manage"]}
+    assert tenant.get(f"{GLOBAL}/{OTHER}/approval", headers=headers).status_code == 403
+    assert tenant.get(GLOBAL, headers=credentials(keys, "auditor")).status_code == 403
+
+
+def test_denial_without_database(client, keys):
+    assert client.get(PERMISSIONS).status_code == 401
+    assert client.get(PERMISSIONS, headers=credentials(keys, "auditor")).status_code == 503
+
+
+def test_no_shared_authority(provider):
+    with pytest.raises(ValueError):
+        verifier.AuthSettings(platform_realm="accesstwin-demo-tech")

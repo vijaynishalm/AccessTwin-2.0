@@ -3,9 +3,11 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from app.modules.authentication.api import router as auth_router
+from app.modules.authentication.authorization import router as authorization_router
 
 router = APIRouter(prefix="/api/v1")
 router.include_router(auth_router)
+router.include_router(authorization_router)
 
 
 class ApiStatus(BaseModel):

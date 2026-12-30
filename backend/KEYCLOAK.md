@@ -52,8 +52,8 @@ Use `Depends(current_identity)` from `app.modules.authentication.api`.
 The verifier checks RS256, issuer, audience, exp, iat, optional nbf, nonblank
 subject and Keycloak payload typ Bearer. Use (iss, sub) together. Any trusted
 realm client issued a qualifying access token can authenticate. Limit audience
-mapper assignments accordingly. There is no session introspection, immediate
-revocation or role enforcement. Platform authorization belongs to Task 011.
+mapper assignments accordingly. There is no session introspection or immediate
+revocation. See [authorization](AUTHORIZATION.md) for role mappings and verification.
 
 ## PowerShell 7 smoke test
 

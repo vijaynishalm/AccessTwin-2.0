@@ -1,4 +1,5 @@
 """Manual Keycloak PKCE smoke test. Run directly with Python 3.12."""
+import argparse
 import asyncio
 import base64
 import hashlib
@@ -7,6 +8,7 @@ import json
 import secrets
 import sys
 import webbrowser
+from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode
 
 ISSUER = "http://localhost:8080/realms/accesstwin-demo-tech/protocol/openid-connect"
@@ -25,6 +27,7 @@ def authorization_url(verifier, state):
         "response_type": "code",
         "response_mode": "form_post",
         "scope": "openid",
+        "prompt": "login",
         "state": state,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
@@ -86,11 +89,21 @@ async def login(verifier):
             pass  # Never log a request or a client disconnect.
         finally:
             writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass  # Browser disconnected.
 
     async with await asyncio.start_server(handle, "127.0.0.1", 5173, limit=16384):
         if not webbrowser.open(authorization_url(verifier, state)):
             raise RuntimeError
         return await asyncio.wait_for(result, 180)
+
+
+def run_login(verifier):
+    # Avoid a pending Proactor accept attaching after the callback server closes.
+    factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    return asyncio.run(login(verifier), loop_factory=factory)
 
 
 def exchange(code, verifier):
@@ -115,39 +128,92 @@ def exchange(code, verifier):
         conn.close()
 
 
-def check(token):
+PERMISSIONS = "/api/v1/auth/permissions"
+ORGS = "/api/v1/auth/verify/organizations"
+# Independent expectations so a regression in the backend policy fails verification.
+READ = {"identities.view", "risks.view", "audit.view"}
+ANALYZE = READ | {"risks.investigate", "simulations.run", "remediation.recommend"}
+EXPECTED = {
+    "auditor": READ,
+    "security-analyst": ANALYZE,
+    "organization-admin": ANALYZE | {"resources.manage", "remediation.approve"},
+}
+KNOWN = {"organizations.manage"}.union(*EXPECTED.values())
+
+
+def check(label, path, token, expected, validate=None):
     conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=10)
+    status = None
     try:
         headers = {} if token is None else {"Authorization": "Bearer " + token}
-        conn.request("GET", ME, headers=headers)
+        conn.request("GET", path, headers=headers)
         with conn.getresponse() as response:
-            return response.status
+            status = response.status
+            ok = status == expected
+            if ok and validate:
+                body = response.read(16385)
+                ok = len(body) <= 16384 and validate(json.loads(body))
+    except Exception:
+        ok = False
     finally:
         conn.close()
+    result = f" HTTP {status}" if status is not None else ""
+    print(f"{label}{result} {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
+def verify(access, identity, role, other):
+    own = None
+
+    def validate(data):
+        nonlocal own
+        own = UUID(data["organization_id"])
+        permissions = data.get("permissions")
+        expected = EXPECTED[role]
+        entries = permissions if isinstance(permissions, list) else []
+        known = {p for p in entries if isinstance(p, str) and p in KNOWN}
+        if known != expected or len(entries) != len(known):
+            for label, names in (("Expected", expected), ("Missing", expected - known),
+                                 ("Unexpected", known - expected)):
+                print(f"{label} permissions: {', '.join(sorted(names)) or 'none'}")
+            if not isinstance(permissions, list) or len(entries) != len(known):
+                print("Invalid, unknown or duplicate permissions")
+            return False
+        return own != other
+
+    results = [
+        check("Access token", ME, access, 200),
+        check("ID token", ME, identity, 401),
+        check("Missing token", ME, None, 401),
+        check("Permissions", PERMISSIONS, access, 200, validate),
+        check("Global administration", ORGS, access, 403),
+    ]
+    if own is None or own == other:
+        return False
+    approval = 204 if role == "organization-admin" else 403
+    results.extend([
+        check("Own organization", f"{ORGS}/{own}/identities", access, 204),
+        check("Own approval", f"{ORGS}/{own}/approval", access, approval),
+        check("Other organization", f"{ORGS}/{other}/identities", access, 403),
+    ])
+    return all(results)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", choices=EXPECTED, default="security-analyst")
+    parser.add_argument("--other-organization", type=UUID, default=uuid4())
+    args = parser.parse_args()
     stage = "Browser login or callback"
     try:
         verifier = secrets.token_urlsafe(64)
-        code = asyncio.run(login(verifier))
+        code = run_login(verifier)
         if not code:
             raise ValueError
         stage = "Token exchange"
         access, identity = exchange(code, verifier)
-        passed = True
-        for label, token, expected in (("Access token", access, 200),
-                                       ("ID token", identity, 401),
-                                       ("Missing token", None, 401)):
-            try:
-                status = check(token)
-                ok = status == expected
-                print(f"{label} HTTP {status} {'PASS' if ok else 'FAIL'}")
-                passed &= ok
-            except Exception:
-                print(f"{label} FAIL")
-                passed = False
-        return 0 if passed else 1
+        stage = "Authorization checks"
+        return 0 if verify(access, identity, args.role, args.other_organization) else 1
     except (Exception, KeyboardInterrupt):
         print(f"{stage} FAIL")
         return 1
