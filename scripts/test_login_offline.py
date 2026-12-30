@@ -1,5 +1,6 @@
 """Offline tests only. Never start a browser, listener or live HTTP connection."""
 import asyncio
+from datetime import datetime
 import io
 import json
 import unittest
@@ -92,6 +93,103 @@ class InventoryTests(unittest.TestCase):
     def test_extra_row(self):
         self.rows["roles"].append(dict(**self.scope, id="extra"))
         self.assertFalse(self.run_inventory())
+
+
+class GraphTests(unittest.TestCase):
+    def setUp(self):
+        self.sid = str(UUID(int=3))
+        self.when = datetime.fromisoformat("2026-12-30T00:00:00Z")
+        self.inventory = dict(identities={}, clients={}, groups={}, roles={})
+        types = dict(human=8, machine=3, group=4, client=13, role=49)
+        nodes = []
+        for kind, count in types.items():
+            for i in range(count):
+                key = f"private-{kind}-{i}"
+                if kind in ("human", "machine"):
+                    self.inventory["identities"][key] = None if kind == "human" else f"private-client-{i}"
+                else:
+                    self.inventory[kind + "s"][key] = None
+                nodes.append(dict(id=f"{kind}:{key}", type=kind, label="private" * 25,
+                                  degree=0, in_degree=0, out_degree=0))
+        edges = []
+        counts = dict.fromkeys(helper.GRAPH_RELATIONS, 0)
+        for flag in ("direct", "inherited"):
+            source, target = nodes[0]["id"], nodes[-1]["id"]
+            relation = flag + "_role"
+            edges.append(dict(id=f"{source}|{relation}|{target}", source=source, target=target,
+                              relationship=relation, evidence="sync_identity_roles." + flag))
+            counts[relation] = 1
+        nodes[0].update(degree=2, out_degree=2)
+        nodes[-1].update(degree=2, in_degree=2)
+        self.data = dict(snapshot=dict(snapshot_id=self.sid, organization_id=str(OWN),
+                                       published_at=self.when.isoformat()),
+                         nodes=nodes, edges=edges,
+                         metrics=dict(total_nodes=77, total_edges=2, nodes_by_type=types,
+                                      edges_by_relationship=counts, weakly_connected_components=76))
+
+    def run_graph(self, status=200, foreign=403, change=False):
+        body = json.dumps(self.data).encode()
+        connections = [MagicMock() for _ in range(3)]
+        for conn, code, content in zip(connections, (status, 200, foreign),
+                                       (body, body + b" " if change else body, b"private")):
+            response = conn.getresponse.return_value.__enter__.return_value
+            response.status = code
+            response.read.return_value = content
+        output = io.StringIO()
+        with patch.object(helper.http.client, "HTTPConnection", side_effect=connections), \
+                redirect_stdout(output):
+            result = helper.verify_graph("private-token", OWN, OTHER, self.sid,
+                                         self.when, self.inventory)
+        for marker in ("private", self.sid, str(OWN), str(OTHER)):
+            self.assertNotIn(marker, output.getvalue())
+        paths = [c.request.call_args.args[1] for c in connections if c.request.called]
+        self.assertEqual(paths[-1], f"{helper.INVENTORY}/{OTHER}/graph")
+        self.assertEqual(paths[:-1], [f"{helper.INVENTORY}/{OWN}/graph?snapshot_id={self.sid}"]
+                         * (len(paths) - 1))
+        if result:
+            self.assertEqual(len(paths), 3)
+        return result
+
+    def test_graph_and_parallel_grants(self):
+        self.assertGreater(len(json.dumps(self.data)), 16384)
+        self.assertTrue(self.run_graph())
+
+    def test_http_and_replay(self):
+        self.assertFalse(self.run_graph(status=503))
+        self.assertFalse(self.run_graph(foreign=200))
+        self.assertFalse(self.run_graph(change=True))
+
+    def test_bad_graph(self):
+        nodes, edges, metrics = self.data["nodes"], self.data["edges"], self.data["metrics"]
+        for obj, key, value in [
+            (self.data["snapshot"], "snapshot_id", str(OTHER)),
+            (self.data["snapshot"], "organization_id", str(OTHER)),
+            (self.data["snapshot"], "published_at", "2025-12-30T00:00:00Z"),
+            (nodes[1], "id", nodes[0]["id"]), (nodes[1], "type", "machine"),
+            (nodes[1], "id", "human:private-unknown"), (nodes[0], "degree", 1),
+            (nodes[0], "in_degree", 1), (nodes[0], "out_degree", 0),
+            (edges[1], "id", edges[0]["id"]), (edges[0], "target", "role:private-missing"),
+            (edges[1], "evidence", edges[0]["evidence"]), (edges[1], "relationship", "direct_role"),
+            (metrics, "total_nodes", 76), (metrics, "total_edges", 3),
+            (metrics, "weakly_connected_components", 75),
+            (metrics["nodes_by_type"], "role", 50),
+            (metrics["edges_by_relationship"], "inherited_role", True),
+        ]:
+            with self.subTest(field=key), patch.dict(obj, {key: value}):
+                self.assertFalse(self.run_graph())
+
+    def test_cli_graph_implies_inventory(self):
+        with patch.object(helper.sys, "argv", ["login", "--graph"]), \
+                patch.object(helper, "run_login", return_value="code"), \
+                patch.object(helper, "exchange", return_value=("access", "identity")), \
+                patch.object(helper, "verify_inventory", return_value=False) as inventory, \
+                patch.object(helper, "check") as check, redirect_stdout(io.StringIO()):
+            def auth(label, path, token, expected, validate=None):
+                return not validate or validate(dict(organization_id=str(OWN),
+                                                      permissions=list(helper.ANALYZE)))
+            check.side_effect = auth
+            self.assertEqual(helper.main(), 1)
+            inventory.assert_called_once_with("access", OWN, unittest.mock.ANY, graph=True)
 
 
 class LoginTests(unittest.TestCase):

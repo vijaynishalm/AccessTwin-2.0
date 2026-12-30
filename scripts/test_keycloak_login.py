@@ -8,6 +8,7 @@ import json
 import secrets
 import sys
 import webbrowser
+from collections import Counter
 from datetime import datetime
 from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode
@@ -142,7 +143,7 @@ EXPECTED = {
 KNOWN = {"organizations.manage"}.union(*EXPECTED.values())
 
 
-def check(label, path, token, expected, validate=None):
+def check(label, path, token, expected, validate=None, *, raw=False, limit=16384):
     conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=10)
     status = None
     try:
@@ -152,8 +153,8 @@ def check(label, path, token, expected, validate=None):
             status = response.status
             ok = status == expected
             if ok and validate:
-                body = response.read(16385)
-                ok = len(body) <= 16384 and validate(json.loads(body))
+                body = response.read(limit + 1)
+                ok = len(body) <= limit and validate(body if raw else json.loads(body))
     except Exception:
         ok = False
     finally:
@@ -201,18 +202,126 @@ def read_inventory(access, own, snapshot, resource, size):
         offset = len(rows)
 
 
-def verify_inventory(access, own, other):
+GRAPH_TYPES = {"human": 8, "machine": 3, "client": 13, "group": 4, "role": 49}
+GRAPH_RELATIONS = {
+    "member_of": ("identity", "group", "sync_memberships"),
+    "parent_group": ("group", "group", "sync_groups.parent_id"),
+    "direct_role": ("identity", "role", "sync_identity_roles.direct"),
+    "inherited_role": ("identity", "role", "sync_identity_roles.inherited"),
+    "group_role": ("group", "role", "sync_group_roles"),
+    "composite_role": ("role", "role", "sync_composites"),
+    "owns_role": ("client", "role", "sync_roles.client_id"),
+    "service_account_of": ("machine", "client", "sync_identities.service_client_id"),
+}
+
+
+def component_count(neighbors):
+    remaining = set(neighbors)
+    count = 0
+    while remaining:
+        count += 1
+        pending = [remaining.pop()]
+        while pending:
+            found = neighbors[pending.pop()] & remaining
+            remaining.difference_update(found)
+            pending.extend(found)
+    return count
+
+
+def validate_graph(data, own, snapshot, published_at, inventory):
+    meta = data["snapshot"]
+    if (meta["organization_id"] != str(own) or meta["snapshot_id"] != snapshot
+            or datetime.fromisoformat(meta["published_at"]) != published_at):
+        return False
+    expected = {}
+    for key, client in inventory["identities"].items():
+        kind = "human" if client is None else "machine"
+        expected[f"{kind}:{key}"] = kind
+    for kind in ("client", "group", "role"):
+        expected.update({f"{kind}:{key}": kind for key in inventory[kind + "s"]})
+    nodes, edges = data["nodes"], data["edges"]
+    if (not isinstance(nodes, list) or not isinstance(edges, list) or len(nodes) != 77
+            or Counter(expected.values()) != GRAPH_TYPES
+            or {node["id"]: node["type"] for node in nodes} != expected):
+        return False
+
+    incoming, outgoing = Counter(), Counter()
+    neighbors = {key: set() for key in expected}
+    relations = dict.fromkeys(GRAPH_RELATIONS, 0)
+    seen = set()
+    for edge in edges:
+        source, target, relation = edge["source"], edge["target"], edge["relationship"]
+        source_type, target_type, evidence = GRAPH_RELATIONS[relation]
+        allowed = ("human", "machine") if source_type == "identity" else (source_type,)
+        if (expected.get(source) not in allowed or expected.get(target) != target_type
+                or edge["evidence"] != evidence or edge["id"] in seen
+                or edge["id"] != f"{source}|{relation}|{target}"):
+            return False
+        seen.add(edge["id"])
+        relations[relation] += 1
+        outgoing[source] += 1
+        incoming[target] += 1
+        neighbors[source].add(target)
+        neighbors[target].add(source)
+    if not relations["direct_role"] or not relations["inherited_role"]:
+        return False
+
+    for node in nodes:
+        key = node["id"]
+        for field, value in (("in_degree", incoming[key]), ("out_degree", outgoing[key]),
+                             ("degree", incoming[key] + outgoing[key])):
+            if type(node[field]) is not int or node[field] != value:
+                return False
+    components = component_count(neighbors)
+    metrics = data["metrics"]
+    for field, value in (("total_nodes", len(nodes)), ("total_edges", len(edges)),
+                         ("weakly_connected_components", components)):
+        if type(metrics[field]) is not int or metrics[field] != value:
+            return False
+    for field, values in (("nodes_by_type", GRAPH_TYPES), ("edges_by_relationship", relations)):
+        if metrics[field] != values or any(type(v) is not int for v in metrics[field].values()):
+            return False
+    print(f"Nodes={len(nodes)} edges={len(edges)} weak components={components}")
+    print(" ".join(f"{kind}={count}" for kind, count in GRAPH_TYPES.items()))
+    print(f"Direct roles={relations['direct_role']} inherited roles={relations['inherited_role']}")
+    return True
+
+
+def verify_graph(access, own, other, snapshot, published_at, inventory):
+    if own == other:
+        return False
+    path = f"{INVENTORY}/{own}/graph?" + urlencode({"snapshot_id": snapshot})
+    first = None
+
+    def validate(body):
+        nonlocal first
+        if not validate_graph(json.loads(body), own, snapshot, published_at, inventory):
+            return False
+        first = body
+        return True
+
+    options = dict(raw=True, limit=8 * 1024 * 1024)
+    valid = check("Graph snapshot, nodes, edges and metrics", path, access, 200, validate, **options)
+    repeat = valid and check("Graph deterministic replay", path, access, 200,
+                             lambda body: body == first, **options)
+    denied = check("Other organization graph", f"{INVENTORY}/{other}/graph", access, 403)
+    return repeat and denied
+
+
+def verify_inventory(access, own, other, *, graph=False):
     if own == other:
         return False
     snapshot = None
+    published_at = None
 
     def published(page):
-        nonlocal snapshot
+        nonlocal snapshot, published_at
         if (not isinstance(page["items"], list) or len(page["items"]) != 1
                 or type(page["has_more"]) is not bool):
             return False
         row = page["items"][0]
-        if row["organization_id"] != str(own) or datetime.fromisoformat(row["published_at"]).tzinfo is None:
+        published_at = datetime.fromisoformat(row["published_at"])
+        if row["organization_id"] != str(own) or published_at.tzinfo is None:
             return False
         snapshot = str(UUID(row["snapshot_id"]))
         return all(type(row[k]) is int and row[k] == n for k, n in COUNTS.items())
@@ -239,10 +348,12 @@ def verify_inventory(access, own, other):
     valid = (humans == COUNTS["humans"] and len(links) == len(set(links)) == COUNTS["services"]
              and set(links) <= inventory["clients"].keys())
     print(f"Humans={humans} service accounts={len(links)} client links {'PASS' if valid else 'FAIL'}")
-    return valid and all(foreign)
+    if not valid or not all(foreign):
+        return False
+    return not graph or verify_graph(access, own, other, snapshot, published_at, inventory)
 
 
-def verify(access, identity, role, other, *, inventory=False):
+def verify(access, identity, role, other, *, inventory=False, graph=False):
     own = None
 
     def validate(data):
@@ -276,7 +387,9 @@ def verify(access, identity, role, other, *, inventory=False):
         check("Own approval", f"{ORGS}/{own}/approval", access, approval),
         check("Other organization", f"{ORGS}/{other}/identities", access, 403),
     ])
-    return all(results) and (not inventory or verify_inventory(access, own, other))
+    if not all(results):
+        return False
+    return not (inventory or graph) or verify_inventory(access, own, other, graph=graph)
 
 
 def main():
@@ -285,6 +398,8 @@ def main():
     parser.add_argument("--other-organization", type=UUID, default=uuid4())
     parser.add_argument("--inventory", action="store_true",
                         help="Also verify the published Task 012 demo inventory")
+    parser.add_argument("--graph", action="store_true",
+                        help="Verify the Task 013 demo graph (includes --inventory)")
     args = parser.parse_args()
     stage = "Browser login or callback"
     try:
@@ -296,7 +411,7 @@ def main():
         access, identity = exchange(code, verifier)
         stage = "Authorization checks"
         return 0 if verify(access, identity, args.role, args.other_organization,
-                           inventory=args.inventory) else 1
+                           inventory=args.inventory, graph=args.graph) else 1
     except (Exception, KeyboardInterrupt):
         print(f"{stage} FAIL")
         return 1
