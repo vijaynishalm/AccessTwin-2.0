@@ -232,3 +232,67 @@ def test_ambiguous_role_rejected(client, db):
     response = client.get(PATH)
     assert response.status_code == 409
     assert "organization-admin" not in response.text
+
+
+HYBRID = PATH + "/hybrid"
+
+
+def test_hybrid_scope_and_fallback(client):
+    result = client.get(HYBRID).json()
+    assert result["rules"] == client.get(PATH).json()
+    assert result["model_status"] == "disabled"
+    assert result["insufficient_data"] and result["outside_synthetic_size_range"]
+    assert all(i["advisory_review"] is None for i in result["identities"])
+    old = client.get(HYBRID, params={"snapshot_id": str(OLD)}).json()
+    assert old["identities"] == [] and old["insufficient_data"]
+    assert client.get(HYBRID, params={"snapshot_id": str(FOREIGN)}).status_code == 404
+    assert client.get(HYBRID.replace(str(ORG), str(OTHER))).status_code == 403
+    assert client.post(HYBRID).status_code == 405
+    client.app.dependency_overrides[effective_access] = lambda: Access(
+        organization_id=ORG, permissions=(Permission.VIEW_IDENTITIES,))
+    assert client.get(HYBRID).status_code == 403
+
+
+def test_bad_selection(client, monkeypatch):
+    from app.modules.risk_analysis import hybrid
+    monkeypatch.setattr(hybrid, "SELECTION", type("Bad", (), {"read_bytes": lambda self: b"{}"})())
+    client.app.state.hybrid = hybrid.initialize()
+    result = client.get(HYBRID).json()
+    assert result["model_status"] == "initialization_failed"
+    assert result["rules"] == client.get(PATH).json()
+
+
+def test_frozen_hybrid(client, data, monkeypatch):
+    from app.modules.risk_analysis import hybrid
+    from app.modules.ml_anomaly import models
+    from app.modules.ml_anomaly.data import Dataset
+    if not hybrid.SELECTION.exists():
+        pytest.skip("Local Task 016 selection required")
+    partition = Dataset.partition
+
+    def train_only(self, split):
+        assert split == "train"
+        return partition(self, split)
+
+    monkeypatch.setattr(Dataset, "partition", train_only)
+    client.app.state.hybrid = hybrid.initialize()
+    monkeypatch.setattr(models, "fit_candidate", lambda *args: pytest.fail("request fit"))
+    response = client.get(HYBRID)
+    assert response.content == client.get(HYBRID).content
+    result = response.json()
+    assert result["model_status"] == "available" and result["experimental"]
+    assert result["rules"] == client.get(PATH).json()
+    assert {i["identity_id"]: i["features"] for i in result["identities"]} == hybrid.extract(data)
+    for item in result["identities"]:
+        flags = []
+        for name in ("isolation_forest", "lof"):
+            signal = item[name]
+            assert signal["flagged"] == (signal["score"] >= signal["threshold"])
+            flags.append(signal["flagged"])
+        assert item["agreement"] == ["neither_flagged", "split", "both_flagged"][sum(flags)]
+        assert item["advisory_review"] == any(flags)
+    monkeypatch.setattr(models.Detector, "score", lambda *args: ([], 0))
+    failed = client.get(HYBRID).json()
+    assert failed["model_status"] == "inference_failed"
+    assert failed["rules"] == result["rules"]
+    assert all(i["lof"] is None for i in failed["identities"])

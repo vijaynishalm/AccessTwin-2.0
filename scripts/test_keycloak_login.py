@@ -14,9 +14,9 @@ from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode
 
 if __package__:
-    from .risk_verification import unique_fields, validate_assessment
+    from .risk_verification import unique_fields, validate_assessment, validate_hybrid
 else:
-    from risk_verification import unique_fields, validate_assessment
+    from risk_verification import unique_fields, validate_assessment, validate_hybrid
 
 ISSUER = "http://localhost:8080/realms/accesstwin-demo-tech/protocol/openid-connect"
 CLIENT = "accesstwin-frontend"
@@ -292,34 +292,46 @@ def validate_graph(data, own, snapshot, published_at, inventory):
     return True
 
 
-def verify_risks(access, own, other, snapshot, graph, id_token):
+def verify_risks(access, own, other, snapshot, graph, id_token, *, hybrid=False):
     if own == other:
         return False
-    path = f"{INVENTORY}/{own}/risks?" + urlencode({"snapshot_id": snapshot})
-    first = None
+    tokens = (access, id_token)
 
     def validate(body):
-        nonlocal first
-        counts = validate_assessment(body, graph, own, snapshot, (access, id_token))
-        first = body
+        counts = validate_assessment(body, graph, own, snapshot, tokens)
         print(f"Findings={sum(counts.values())} high={counts['high']} "
               f"medium={counts['medium']} low={counts['low']}")
-        return True
-
     def denial(message):
         return lambda body: json.loads(body, object_pairs_hook=unique_fields) == {"detail": message}
 
-    options = dict(raw=True, limit=8 * 1024 * 1024)
-    valid = check("Risk policy, snapshot and graph evidence", path, access, 200, validate, **options)
-    repeat = valid and check("Risk deterministic replay", path, access, 200,
-                             lambda body: body == first, **options)
-    missing = check("Unauthenticated risks", path, None, 401, denial("Unauthorized"), raw=True)
-    denied = check("Other organization risks", f"{INVENTORY}/{other}/risks", access, 403,
-                   denial("Forbidden"), raw=True)
-    return repeat and missing and denied
+    def probe(resource, label, validator):
+        path = f"{INVENTORY}/{own}/{resource}?" + urlencode({"snapshot_id": snapshot})
+        first = None
+
+        def capture(body):
+            nonlocal first
+            validator(body)
+            first = body
+            return True
+
+        options = dict(raw=True, limit=8 * 1024 * 1024)
+        valid = check(label, path, access, 200, capture, **options)
+        repeat = valid and check(f"{resource} deterministic replay", path, access, 200,
+                                 lambda body: body == first, **options)
+        missing = check(f"Unauthenticated {resource}", path, None, 401, denial("Unauthorized"), raw=True)
+        denied = check(f"Other organization {resource}", f"{INVENTORY}/{other}/{resource}",
+                       access, 403, denial("Forbidden"), raw=True)
+        return first if repeat and missing and denied else None
+
+    rules = probe("risks", "Risk policy, snapshot and graph evidence", validate)
+    if rules is None:
+        return False
+    return not hybrid or probe(
+        "risks/hybrid", "Hybrid models, advisory scores, adequacy and policy",
+        lambda body: validate_hybrid(body, rules, graph, tokens)) is not None
 
 
-def verify_graph(access, own, other, snapshot, published_at, inventory, *, risk_id_token=None):
+def verify_graph(access, own, other, snapshot, published_at, inventory, *, risk_id_token=None, hybrid=False):
     if own == other:
         return False
     path = f"{INVENTORY}/{own}/graph?" + urlencode({"snapshot_id": snapshot})
@@ -341,10 +353,10 @@ def verify_graph(access, own, other, snapshot, published_at, inventory, *, risk_
     if not repeat or not denied:
         return False
     return risk_id_token is None or verify_risks(
-        access, own, other, snapshot, json.loads(first), risk_id_token)
+        access, own, other, snapshot, json.loads(first), risk_id_token, hybrid=hybrid)
 
 
-def verify_inventory(access, own, other, *, graph=False, risk_id_token=None):
+def verify_inventory(access, own, other, *, graph=False, risk_id_token=None, hybrid=False):
     if own == other:
         return False
     snapshot = None
@@ -387,10 +399,10 @@ def verify_inventory(access, own, other, *, graph=False, risk_id_token=None):
     if not valid or not all(foreign):
         return False
     return not graph or verify_graph(access, own, other, snapshot, published_at, inventory,
-                                     risk_id_token=risk_id_token)
+                                     risk_id_token=risk_id_token, hybrid=hybrid)
 
 
-def verify(access, identity, role, other, *, inventory=False, graph=False, risks=False):
+def verify(access, identity, role, other, *, inventory=False, graph=False, risks=False, hybrid=False):
     own = None
 
     def validate(data):
@@ -426,8 +438,8 @@ def verify(access, identity, role, other, *, inventory=False, graph=False, risks
     ])
     if not all(results):
         return False
-    if risks:
-        return verify_inventory(access, own, other, graph=True, risk_id_token=identity)
+    if risks or hybrid:
+        return verify_inventory(access, own, other, graph=True, risk_id_token=identity, hybrid=hybrid)
     return not (inventory or graph) or verify_inventory(access, own, other, graph=graph)
 
 
@@ -441,6 +453,8 @@ def main():
                         help="Verify the Task 013 demo graph (includes --inventory)")
     parser.add_argument("--risks", action="store_true",
                         help="Verify Task 014 policy 014.1 (includes --graph and --inventory)")
+    parser.add_argument("--hybrid", action="store_true",
+                        help="Require enabled Task 017 models (includes --risks, --graph and --inventory)")
     args = parser.parse_args()
     stage = "Browser login or callback"
     try:
@@ -452,7 +466,8 @@ def main():
         access, identity = exchange(code, verifier)
         stage = "Authorization checks"
         return 0 if verify(access, identity, args.role, args.other_organization,
-                           inventory=args.inventory, graph=args.graph, risks=args.risks) else 1
+                           inventory=args.inventory, graph=args.graph, risks=args.risks,
+                           hybrid=args.hybrid) else 1
     except (Exception, KeyboardInterrupt):
         print(f"{stage} FAIL")
         return 1

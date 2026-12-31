@@ -147,3 +147,38 @@ def validate_assessment(body, graph, own, snapshot, tokens):
     if remaining or canonical(counts) != canonical(data["severity_counts"]):
         raise ValueError
     return counts
+
+
+def validate_hybrid(body, rules_body, graph, tokens):
+    """Compare with the already verified Task 014 response for this demo snapshot."""
+    data = json.loads(body, object_pairs_hook=unique_fields)
+    encoded = canonical(data)  # Reject NaN and infinities anywhere in the response.
+    kinds = {n["id"]: n["type"] for n in graph["nodes"] if n["type"] in ("human", "machine")}
+    counts = Counter(kinds.values())
+    if (any(t and t in encoded for t in tokens)
+            or canonical(data["rules"]) != canonical(json.loads(rules_body))
+            or data["model_status"] != "available"
+            or not re.fullmatch(r"016\.1-[0-9a-f]{12}", data["model_version"])
+            or data["experimental"] is not True or data["insufficient_data"] is not True
+            or data["outside_synthetic_size_range"] is not True
+            or type(data["identity_count"]) is not int or data["identity_count"] != len(kinds)
+            or not kinds or not isinstance(data["identities"], list)):
+        raise ValueError
+    for row in data["identities"]:
+        kind = kinds.pop(row["identity_id"])
+        if (type(row["same_kind_peers"]) is not int or row["same_kind_peers"] != counts[kind] - 1
+                or not isinstance(row["outside_normal_range"], list)):
+            raise ValueError
+        flags = 0
+        for name in ("isolation_forest", "lof"):
+            signal = row[name]
+            if (set(signal) != {"score", "threshold", "flagged"}
+                    or any(type(signal[k]) not in (float, int) for k in ("score", "threshold"))
+                    or signal["flagged"] is not (signal["score"] >= signal["threshold"])):
+                raise ValueError
+            flags += signal["flagged"]
+        if (row["agreement"] != ("neither_flagged", "split", "both_flagged")[flags]
+                or row["advisory_review"] is not (flags > 0)):
+            raise ValueError
+    if kinds:
+        raise ValueError

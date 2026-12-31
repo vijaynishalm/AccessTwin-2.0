@@ -2,6 +2,7 @@
 from collections.abc import Awaitable, Callable
 
 from contextlib import asynccontextmanager
+import os
 
 from pydantic import ValidationError
 from fastapi import FastAPI, Request, Response
@@ -12,11 +13,13 @@ from app.core.config import DatabaseSettings, Settings
 from app.core.database import Database, build_engine
 from app.core.logging import response_logger
 from app.modules.authentication.verifier import AuthSettings, Verifier
+from app.modules.risk_analysis.hybrid import initialize
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     application.state.verifier = Verifier(AuthSettings())
+    application.state.hybrid = initialize() if os.getenv("ACCESSTWIN_HYBRID_ML") == "1" else None
     application.state.database = None
     try:
         settings = DatabaseSettings()

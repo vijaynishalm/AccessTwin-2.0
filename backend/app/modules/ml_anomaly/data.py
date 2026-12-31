@@ -129,9 +129,12 @@ class Scaler:
     scales: tuple[float, ...]
 
     def transform(self, rows):
+        return self.transform_values(row.values for row in rows)
+
+    def transform_values(self, values):
         indexes = [FIELDS.index(name) for name in self.selected]
-        return [[(row.values[i] - mu) / sd for i, mu, sd in zip(indexes, self.means, self.scales)]
-                for row in rows]
+        return [[(row[i] - mu) / sd for i, mu, sd in zip(indexes, self.means, self.scales)]
+                for row in values]
 
 
 def preprocessing(train):

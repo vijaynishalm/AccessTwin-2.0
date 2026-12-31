@@ -40,8 +40,9 @@ class RiskChecks(unittest.TestCase):
                          severity_counts=dict(high=0, medium=1, low=0),
                          evaluated_rules=["R001", "R002", "R003", "R004", "R005"])
 
-    def run_checks(self, status=200, missing=401, foreign=403, replay=False, leak=False):
-        body = json.dumps(self.data).encode()
+    def run_checks(self, status=200, missing=401, foreign=403, replay=False, leak=False, hybrid=None):
+        rules = json.dumps(self.data).encode()
+        body = json.dumps(hybrid).encode() if hybrid is not None else rules
         if leak:
             denial = b'{"detail":"Unauthorized","secret":"private-value"}'
         else:
@@ -56,6 +57,15 @@ class RiskChecks(unittest.TestCase):
             conn = MagicMock()
 
             def request(method, path, headers):
+                if hybrid is not None and "/risks/hybrid" not in path:
+                    response = conn.getresponse.return_value.__enter__.return_value
+                    if not headers:
+                        response.status, response.read.return_value = 401, b'{"detail":"Unauthorized"}'
+                    elif str(OTHER) in path:
+                        response.status, response.read.return_value = 403, b'{"detail":"Forbidden"}'
+                    else:
+                        response.status, response.read.return_value = 200, rules
+                    return
                 name = ("missing" if not headers else "foreign" if str(OTHER) in path
                         else "second" if calls else "first")
                 calls.append((name, method, path, headers))
@@ -67,7 +77,8 @@ class RiskChecks(unittest.TestCase):
 
         output = io.StringIO()
         with patch.object(helper.http.client, "HTTPConnection", connection), redirect_stdout(output):
-            ok = helper.verify_risks("private-access", OWN, OTHER, SID, self.graph, "private-id")
+            ok = helper.verify_risks("private-access", OWN, OTHER, SID, self.graph, "private-id",
+                                     hybrid=hybrid is not None)
         for marker in ("private", "human:h", "role:r", "organization-admin", "client:c",
                        SID, str(OWN), str(OTHER), self.finding["finding_id"]):
             self.assertNotIn(marker, output.getvalue())
@@ -76,7 +87,7 @@ class RiskChecks(unittest.TestCase):
             self.assertEqual(method, "GET")
             expected = (f"/api/v1/organizations/{OTHER}/risks" if name == "foreign" else
                         f"/api/v1/organizations/{OWN}/risks?snapshot_id={SID}")
-            self.assertEqual(path, expected)
+            self.assertEqual(path, expected if hybrid is None else expected.replace("/risks", "/risks/hybrid"))
             self.assertEqual(headers, {} if name == "missing" else {"Authorization": "Bearer private-access"})
         if ok:
             self.assertEqual(len(calls), 4)
@@ -137,6 +148,35 @@ class RiskChecks(unittest.TestCase):
             with self.subTest(options=options):
                 self.assertFalse(self.run_checks(**options))
 
+    def test_hybrid(self):
+        row = dict(identity_id="human:h", same_kind_peers=0, outside_normal_range=[],
+                   isolation_forest=dict(score=0.7, threshold=0.7, flagged=True),
+                   lof=dict(score=1.1, threshold=2.3, flagged=False),
+                   agreement="split", advisory_review=True)
+        result = dict(rules=deepcopy(self.data), model_status="available",
+                      model_version="016.1-01582bfda0b7", experimental=True,
+                      insufficient_data=True, outside_synthetic_size_range=True,
+                      identity_count=1, identities=[row])
+        self.assertTrue(self.run_checks(hybrid=result))
+        for options in [dict(status=503), dict(missing=200), dict(foreign=200),
+                        dict(replay=True), dict(leak=True)]:
+            self.assertFalse(self.run_checks(hybrid=result, **options))
+        for obj, key, value in [
+            (result, "model_status", "disabled"), (result, "experimental", False),
+            (result, "insufficient_data", False), (result, "outside_synthetic_size_range", False),
+            (result, "identities", []), (result, "identities", [row, row]),
+            (result["rules"], "snapshot_id", str(OTHER)),
+            (result["rules"]["findings"][0], "severity", "high"),
+            (result["rules"], "findings", []), (row, "agreement", "both_flagged"),
+            (row, "advisory_review", False), (row, "lof", None),
+            (row, "identity_id", "private-user"), (row, "debug", "private-access"),
+            (row["lof"], "score", float("inf")), (row["lof"], "flagged", True),
+            (row["isolation_forest"], "score", float("nan")),
+            (row["isolation_forest"], "score", True),
+        ]:
+            with self.subTest(key=key), patch.dict(obj, {key: value}):
+                self.assertFalse(self.run_checks(hybrid=result))
+
     def test_cli_reuses_login(self):
         def auth(label, path, token, expected, validate=None):
             return not validate or validate(dict(organization_id=str(OWN), permissions=list(helper.ANALYZE)))
@@ -149,4 +189,10 @@ class RiskChecks(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             self.assertEqual(helper.main(), 1)
             login.assert_called_once()
-            inventory.assert_called_once_with("access", OWN, ANY, graph=True, risk_id_token="identity")
+            inventory.assert_called_once_with("access", OWN, ANY, graph=True, risk_id_token="identity",
+                                              hybrid=False)
+            inventory.reset_mock()
+            helper.sys.argv[1] = "--hybrid"
+            self.assertEqual(helper.main(), 1)
+            inventory.assert_called_once_with("access", OWN, ANY, graph=True, risk_id_token="identity",
+                                              hybrid=True)
