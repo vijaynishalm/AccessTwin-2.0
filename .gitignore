@@ -1,12 +1,17 @@
 # Environment and local secrets
 .env
 .env.*
+*.env
 !.env.example
 *.pem
 *.key
 *.crt
 *.p12
 *.pfx
+*.jks
+*.keystore
+.npmrc
+.pypirc
 secrets/
 
 # Python virtual environments and caches

@@ -1,9 +1,8 @@
 ﻿# Task 007 | Keycloak demo identities
 
-Run from Windows PowerShell with Python 3.12. No third-party packages are required.
+Run from the repository root in Windows PowerShell with Python 3.12. No third-party packages are required.
 
 ```powershell
-Set-Location 'C:\Users\Admin\Projects\AccessTwin-2.0'
 python -B -m unittest discover -s scripts -p test_provision_keycloak.py -v
 ```
 

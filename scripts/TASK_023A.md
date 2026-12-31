@@ -31,7 +31,6 @@ daemon and trusted repository checkout. Use a private workstation. Do not enable
 Docker debug tracing, HTTP tracing or process memory dumps.
 
 ```powershell
-Set-Location 'C:\Users\Admin\Projects\AccessTwin-2.0'
 $py = '.\backend\.venv\Scripts\python.exe'
 & $py -B scripts\risk_lab.py --check
 if ($LASTEXITCODE -ne 0) { throw 'Preflight failed' }

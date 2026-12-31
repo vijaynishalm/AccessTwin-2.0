@@ -4,7 +4,7 @@ AccessTwin helps a security analyst answer two questions about a Keycloak permis
 
 The local MVP captures an organization's human and machine identities, explains effective roles in a graph, flags policy violations and compares proposed removals on a copy of a snapshot. An analyst declares which roles must survive. Remediation stops at a recommendation. AccessTwin never applies a simulated change to Keycloak.
 
-[Local setup](#local-setup) · [Analyst workflow](#analyst-workflow) · [R004 experiment](#controlled-r004-experiment) · [Verification](#verification) · [Limits](#release-limits)
+[Local setup](#local-setup) · [Analyst workflow](#analyst-workflow) · [R004 experiment](#controlled-r004-experiment) · [Verification](#verification) · [Limits](#release-limits) · [License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [Security](SECURITY.md)
 
 ## Architecture
 
@@ -179,3 +179,27 @@ Task 024 passed 48 script tests and 15 frontend tests with no skips or warnings.
 - ML is experimental. The 11-identity demo is below the synthetic 40–60 population range. Missing same-kind peers also limit interpretation.
 - Recommendations are bounded and depend on accurate declarations. Remediation is simulation-only. Setup and lab provisioning are separate administrative operations.
 - Production hardening remains open, including HTTPS, reverse proxy and callback routing, logout validation, least-privilege database roles and end-to-end testing.
+
+## Reproducing ML artifacts on a fresh clone
+
+The `datasets/` and `experiments/artifacts/` directories are excluded from Git. The backend runs with ML disabled by default (`$env:ACCESSTWIN_HYBRID_ML = '0'`), which keeps deterministic rules (`GET /risks`) and graph features available without any ML artifacts or model fitting.
+
+To regenerate the synthetic Task 015 dataset and Task 016 evaluation artifacts locally from the repository root, use the verified commands from [ML features](backend/ML_FEATURES.md) and [ML models](backend/ML_MODELS.md):
+
+```powershell
+Set-Location backend
+$py = '.\.venv\Scripts\python.exe'
+& $py -B -m app.modules.ml_features.export --seed 15015 --records 2000 --families 20 --anomaly-rate 0.08 --output-name task015
+& $py -B -m app.modules.ml_anomaly.experiment --approved-training --seed 16016 --output-name task016
+```
+
+To start the API with experimental hybrid ML enabled after regenerating those artifacts, set `$env:ACCESSTWIN_HYBRID_ML = '1'` before launching Uvicorn (see [hybrid setup](backend/HYBRID_RISK.md)).
+
+## AI-assisted development disclosure
+
+AccessTwin 2.0 was designed and directed by its creator, Vijay Nishal Magesh Kumar. AI coding assistants were used to support implementation, documentation, debugging, and test authoring. The creator performed architectural decision-making, system integration, and hands-on verification. Third-party frameworks, libraries, and algorithms remain separately acknowledged in [third-party notices](THIRD_PARTY_NOTICES.md).
+
+## License and security
+
+- **License:** Project-owned source code, documentation, and original assets are licensed under the [MIT License](LICENSE). Third-party dependencies, embedded icon notices, and external container images remain governed by their respective licenses as documented in [third-party notices](THIRD_PARTY_NOTICES.md).
+- **Security:** See the [security policy](SECURITY.md) for supported MVP scope and responsible vulnerability reporting guidance.

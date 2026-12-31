@@ -8,7 +8,7 @@ and verification of the protected GET /api/v1/auth/me endpoint.
 Use the existing Python 3.12 environment. Tests require no running database. The frozen hybrid test can fit models if local selection artifacts exist. Run the full suite only when fitting is permitted.
 
 ```powershell
-Set-Location C:\Users\Admin\Projects\AccessTwin-2.0\backend
+Set-Location backend
 $py = '.\.venv\Scripts\python.exe'
 & $py -m pip install -r requirements-dev.txt
 & $py -m pytest -q tests
