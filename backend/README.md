@@ -5,7 +5,7 @@ and verification of the protected GET /api/v1/auth/me endpoint.
 
 ## Local setup (Windows PowerShell)
 
-Use the existing Python 3.12 environment. Tests require no running database.
+Use the existing Python 3.12 environment. Tests require no running database. The frozen hybrid test can fit models if local selection artifacts exist. Run the full suite only when fitting is permitted.
 
 ```powershell
 Set-Location C:\Users\Admin\Projects\AccessTwin-2.0\backend
@@ -26,6 +26,7 @@ try {
     if ($LASTEXITCODE) { throw 'Migration failed' }
     & $py -m alembic current
     if ($LASTEXITCODE) { throw 'Revision check failed' }
+    $env:ACCESSTWIN_HYBRID_ML = '0'
     & $py -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log
 } finally {
     $env:ACCESSTWIN_DB_PASSWORD = $null
@@ -33,7 +34,7 @@ try {
 }
 ```
 
-Expect revision 0001_organizations (head). In another PowerShell window run
+Expect revision 0002_identity_snapshots (head). In another PowerShell window run
 
 ```powershell
 curl.exe -i http://127.0.0.1:8000/health

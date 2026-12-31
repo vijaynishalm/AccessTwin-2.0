@@ -1,55 +1,31 @@
-# AccessTwin 2.0 implementation roadmap
+# AccessTwin 2.0 roadmap
 
-**Baseline through Task 013.** The project has progressed from scaffolding to a working identity inventory and graph API. The [approved architecture decisions](DECISIONS.md) remain in effect.
+## Local MVP through Task 024
 
-## Delivered
-
-| Milestone | Implemented scope |
+| Milestone | Delivered |
 | --- | --- |
-| Phase 0 — Repository foundation | Project layout, ignore rules, architecture and decision records |
-| Phase 1 — Local IAM infrastructure | Docker Compose, separate Keycloak and AccessTwin databases on one PostgreSQL server, real Keycloak realm configuration and demo human and machine provisioning |
-| Phase 2 — Backend and ingestion | Python 3.12 FastAPI modular monolith, health and readiness routes, SQLAlchemy, Alembic, JWT authentication and organization-aware RBAC |
-| Task 012 — Identity snapshots | Read-only Keycloak synchronization, dry runs, transactional publication, historical snapshots and protected paginated inventory APIs |
-| Task 013 — Graph foundation | NetworkX directed multigraph, assignment provenance, deterministic graph responses, structural metrics and a protected read API |
+| Foundation through Task 013 | Local Compose services, FastAPI, JWT and tenant RBAC, read-only Keycloak collection, transactional PostgreSQL snapshots, inventory and directed graph APIs |
+| Task 014 | Deterministic rules R001–R005 with role evidence and policy versioning |
+| Tasks 015–017 | Synthetic feature export, held-out anomaly benchmarks and optional hybrid advisory |
+| Task 018 | Counterfactual grant reconstruction, required-role checks and bounded recommendations |
+| Dashboard and Tasks 020–021 | React analyst workspace, PKCE, session and request cancellation, scenario isolation, explicit empty declarations and frontend regressions |
+| Task 023 | [Controlled R004 demonstration](../scripts/TASK_023A.md) with a real disposable Keycloak realm, private SQLite publication and verified cleanup |
+| Task 024 | [Release instructions and evidence](../README.md), repository checks, offline regression and production build |
 
-## Verification baseline
+## What the evidence covers
 
-- The Task 013 regression run passed **119 automated tests** across the backend (95) and scripts (24).
-- The [verified live inventory](../backend/IDENTITY_SYNC.md) contains 11 identities, 13 clients, 4 groups and 49 roles. The expected graph size is 77 nodes.
-- The browser helper can verify a live graph against the same published inventory. Record live results separately from synthetic regression results.
+- Earlier [PostgreSQL synchronization](../backend/IDENTITY_SYNC.md) captured 11 identities, 13 clients, 4 groups and 49 roles in the demo organization.
+- The isolated lab confirmed one accepted role removal out of three candidates. All three were rejected without requirements. It exercised the engines outside the dashboard and production synchronization path.
+- [Synthetic benchmarks](../backend/ML_MODELS.md) measure one generated holdout. Operational accuracy and combined advisory performance remain unknown.
+- Release verification passed 48 script tests, 15 frontend tests and the production build. See the [verification record](../README.md#verification) for earlier backend coverage.
 
-## Remaining work
+## Next acceptance gates
 
-### Phase 3 — Risk analysis and contextual policies
+1. **Integration.** Reproduce setup from a clean checkout. Verify login, refresh, logout and callback routing in a browser. Exercise auditor and analyst roles against a pinned PostgreSQL snapshot and confirm cross-organization denial.
+2. **Evidence integrity.** Separate schema owner and runtime privileges. Enforce append-only published records in PostgreSQL and test rejected updates and deletes. Validate backup and restore procedures.
+3. **Deployment.** Harden TLS, reverse proxy routing, headers, credential rotation, monitoring and dependency resolution. Review the Starlette test-client deprecation.
+4. **Analyst experience.** Test responsive layouts and parallel graph edges. Extend inventory search beyond page-local filtering and expose older history through pagination.
+5. **Research.** Check predicted removals against independent authorization observations in controlled environments. Measure missed alternatives under the eight-edge search bound, required-access loss, runtime and disruption. Evaluate ML across independent populations, seeds and administrator subgroups.
+6. **Governance.** Any future change execution requires a separately reviewed write path, explicit approval, append-only audit events and post-change synchronization. Keep the collector read-only. The MVP has no execution endpoint.
 
-The graph foundation and organization-aware RBAC are in place. Planned extensions include:
-
-- Add deterministic checks for excessive privileges and separation-of-duties conflicts. Establish activity evidence before evaluating dormancy.
-- Evaluate privilege paths, centrality and blast radius using NetworkX.
-- Develop and benchmark ML scoring with scikit-learn, pandas and NumPy alongside rules and graph analysis.
-- Explain findings with supporting evidence and evaluate contextual risk policies.
-- Add append-only audit logging for policy decisions and later remediation workflows.
-
-### Phase 4 — Analyst dashboard
-
-Build the React, TypeScript and Vite dashboard with a dark theme, collapsible navigation, status bar and configurable widgets. Start with an interactive 2D graph. Add risk evidence, policy management and audit views as the underlying capabilities become available.
-
-### Phase 5 — Administrator-approved remediation
-
-Develop proposals for actions such as revoking a role or disabling a service account. Require explicit administrator approval before any remediation changes Keycloak. Record proposals, decisions, reasons and actions in the audit trail. Re-synchronize after an approved change to verify the outcome.
-
-### Phase 6 — Research and benchmarking
-
-Build reproducible experiments in `experiments/` with local datasets and documented baselines. Evaluate hybrid risk models and consider optional 3D exploration after the 2D experience is established.
-
-## Proposed research direction
-
-**Evidence-verified counterfactual identity analysis** would investigate whether a smaller set of changes can remove unwanted access while preserving required business access. The following experiments are proposed and remain unimplemented.
-
-1. Define unwanted access and independently documented business requirements for human and machine identities.
-2. Simulate changes on a copy of a fixed snapshot. Recompute affected assignments, including alternate group and composite paths.
-3. Verify predicted outcomes against independent access checks in a controlled environment. Flag unsupported conclusions as uncertain.
-4. Compare candidate remediations by change count and disruption. Claim a minimum only when the evaluated search space and objective justify it.
-5. Report unwanted access removed, required access retained, number of changes, verification disagreements and runtime.
-
-Simulation results would inform administrator review. The existing read-only synchronization process would retain its current permissions.
+Optional 3D exploration remains deferred. See [architecture decisions](DECISIONS.md).

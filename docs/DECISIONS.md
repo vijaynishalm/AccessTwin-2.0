@@ -1,13 +1,13 @@
 # AccessTwin 2.0 — Architecture Decision Records (ADRs)
 
-This document records the foundational architectural decisions approved prior to Phase 1 implementation.
+ADR-001 through ADR-008 describe the original architecture. ADR-009 through ADR-011 record how the local MVP handles simulations, experimental evidence and verification.
 
 ---
 
 ## ADR-001: Modular Monolith Backend (Python 3.12 + FastAPI)
 - **Status:** Approved
 - **Decision:** Build the backend as a modular monolith using Python 3.12 and FastAPI rather than separate microservices.
-- **Rationale:** Simplifies local development on Windows 11, keeps data-science libraries (`scikit-learn`, `pandas`, `numpy`, `networkx`) in-process with the API, and enforces clean module boundaries without distributed systems overhead.
+- **Rationale:** Simplifies local development on Windows 11, keeps data-science libraries (`scikit-learn`, `numpy`, `networkx`) in-process with the API, and enforces clean module boundaries without distributed systems overhead.
 
 ## ADR-002: Frontend Stack (React + TypeScript + Vite)
 - **Status:** Approved
@@ -26,8 +26,8 @@ This document records the foundational architectural decisions approved prior to
 
 ## ADR-005: Hybrid Risk Analysis (Rules + ML + Graph)
 - **Status:** Approved
-- **Decision:** Combine rule-based checks, `scikit-learn`/`pandas`/`numpy` ML scoring, and `networkx` graph analysis, paired with evidence-based explanations.
-- **Rationale:** Pure rules miss subtle behavioral/structural anomalies, while pure ML lacks deterministic policy enforcement and clear auditability. Combining all three yields explainable, high-confidence risk intelligence.
+- **Decision:** Combine rule-based checks, `scikit-learn`/`numpy` ML scoring, and `networkx` graph analysis, paired with evidence-based explanations.
+- **Rationale:** Rules provide reproducible findings with grant evidence. Experimental detectors suggest review of unusual graph features. Their scores convey no calibrated confidence and cannot authorize remediation.
 
 ## ADR-006: 2D Identity Graph First, 3D Optional Later
 - **Status:** Approved
@@ -36,10 +36,30 @@ This document records the foundational architectural decisions approved prior to
 
 ## ADR-007: Administrator-Approved Remediation & Audit Logging
 - **Status:** Approved
-- **Decision:** All automated remediation proposals require explicit administrator approval before modifying Keycloak state, and all decisions/actions are recorded in an audit log.
+- **Decision:** Any future execution path must require administrator approval and record decisions and actions in an audit log. Execution and that audit trail remain future work.
 - **Rationale:** Prevents accidental lockouts or service outages from automated false positives while preserving accountability.
 
 ## ADR-008: Local-First, Zero Mandatory Paid Services
 - **Status:** Approved
 - **Decision:** Avoid mandatory paid APIs or cloud services; support reproducible local development on Windows 11 via Docker Compose.
 - **Rationale:** Keeps the platform self-contained, reproducible for research benchmarking, and free of external billing dependencies.
+
+## ADR-009 — Snapshot-scoped simulation and recommendation
+
+**Status** — Implemented in the local MVP.
+
+Evaluate changes on a graph copy under the same organization, snapshot and server policy. Reconstruct inherited paths and reject proposals that lose declared roles, leave safety unknown or introduce findings. Missing requirements mean unknown safety. An explicit empty set allows loss of all roles for that identity and requires UI confirmation.
+
+Bound the search to singles and pairs among the first eight eligible edges and return up to five proposals. This caps work at 36 combinations and limits optimality claims. No proposal changes Keycloak. Application-level preservation of history still needs database enforcement.
+
+## ADR-010 — Separate experimental evidence from policy evidence
+
+**Status** — Implemented in the local MVP.
+
+The deterministic assessment governs simulation and recommendation. The optional hybrid response preserves it even when scoring fails. Publish [synthetic detector metrics](../backend/ML_MODELS.md) with population and subgroup limits. Avoid extrapolating those results to live employees or service accounts.
+
+## ADR-011 — Disposable positive-risk verification
+
+**Status** — Implemented and demonstrated in Task 023.
+
+Use a dedicated Keycloak realm, restricted collector and in-memory SQLite adapter to exercise the engines without changing the existing demo realm. The adapter omits PostgreSQL locking and historical removal review. The [live experiment](../scripts/TASK_023A.md) verifies modelled access preservation. Browser integration, PostgreSQL publication and independent runtime authorization checks require separate evidence.

@@ -1,14 +1,14 @@
 # AccessTwin 2.0 architecture
 
-This document describes the implementation through Task 013 and the approved direction for later work. [ADR-001 through ADR-008](DECISIONS.md) remain the architectural baseline.
+This document describes the local MVP through Task 024. [Architecture decisions](DECISIONS.md) remain the architectural baseline.
 
 ## Implemented system
 
 AccessTwin runs as a Python 3.12 FastAPI modular monolith. Local development targets Windows 11. The root [Compose configuration](../compose.yaml) runs real Keycloak IAM and one PostgreSQL server. Keycloak and AccessTwin use separate databases and credentials.
 
 ```text
-Browser helper -- OIDC authorization code + PKCE --> Keycloak
-Browser helper -- bearer access token --> FastAPI
+React dashboard -- OIDC authorization code + PKCE --> Keycloak
+React dashboard -- bearer access token --> FastAPI
 FastAPI -- organization-scoped reads --> AccessTwin database
 
 Manual sync CLI -- read-only Admin REST requests --> Keycloak
@@ -21,7 +21,7 @@ Keycloak owns its database. The synchronization CLI reads the Admin REST API and
 ## Trust boundaries
 
 - **Provisioning** uses a separate [demo setup script](../scripts/TASK_007.md) to create human users, service accounts, application clients and access assignments. This is an administrative operation.
-- **Authentication** validates signed Keycloak access JWTs using issuer-specific keys. The browser helper uses authorization code flow with PKCE and state validation.
+- **Authentication** validates signed Keycloak access JWTs using issuer-specific keys. The dashboard uses authorization code flow with PKCE and state validation.
 - **Authorization** maps the verified issuer's realm to a registered organization UUID. The existing RBAC dependency checks the requested organization and `identities.view` before inventory or graph reads. Platform administration is a separate permission boundary.
 - **Synchronization** uses client credentials for the dedicated `accesstwin-sync` service account. Its realm-management grants are limited to viewing users, clients and the realm. The connector currently targets `accesstwin-demo-tech`. The approved design assigns a separate realm to each organization.
 
@@ -53,24 +53,14 @@ Separate edges retain parallel direct and inherited grants. The API reports degr
 
 Graph reachability alone cannot establish runtime access. A stored inherited flag records an effective grant in the collected model and may have multiple possible explanations.
 
-## Verification through Task 013
+## Risk and scenario paths
 
-The regression baseline is **119 passing automated tests** (95 backend and 24 script tests). Coverage includes JWT and tenant checks, snapshot rollback, graph relationships, metrics and deterministic serialization. Live synchronization separately verified 8 humans, 3 machines, 13 clients, 4 groups and 49 roles in the demo realm.
+The same organization-scoped loader feeds GET /risks and GET /risks/hybrid under the organization prefix. Both require risks.view. The server evaluates policy 014.1 on effective grants. Optional detectors add experimental review signals. The [synthetic evaluation](../backend/ML_MODELS.md) documents the training population and holdout.
 
-## Approved future components
+POST /simulations and POST /recommendations also require simulations.run and remediation.recommend respectively. Both reconstruct effective roles on a graph copy and reassess deterministic findings. Recommendations are bounded to 36 candidates and five returned results. [Required-access semantics](../backend/SIMULATION.md) distinguish unknown requirements from an explicitly empty set. No remediation writes are exposed.
 
-| Area | Planned capabilities |
-| --- | --- |
-| Hybrid risk analysis | Deterministic rules, scikit-learn, pandas and NumPy scoring, NetworkX path analysis and evidence-based explanations |
-| Contextual policies | Evaluate identity type, realm, sensitivity and supported risk signals alongside RBAC |
-| Dashboard | React, TypeScript and Vite with a dark theme, collapsible navigation, status bar, customizable widgets and interactive 2D graph. Optional 3D exploration comes later. |
-| Governance | Explicit administrator approval before remediation changes Keycloak, with append-only auditing of findings, policy decisions, approvals, rejections and actions |
-| Research | Reproducible local experiments and benchmarks. Keep sensitive datasets and trained model artifacts out of Git. |
+The Vite development proxy forwards relative API and health requests. The React dashboard keeps tokens in memory, cancels superseded work and keys page state by session, organization and snapshot. The server remains responsible for authorization.
 
-The local-first architecture requires no paid services or APIs. Keep secrets outside source control.
+## Verification boundaries
 
-## Proposed research boundary
-
-Evidence-verified counterfactual identity analysis would start from a fixed snapshot and simulate candidate changes in isolation. For example, removing a direct grant might leave the same role available through a group. A simulation would need to recompute inherited access and check both the unwanted grant and documented business requirements.
-
-Minimum-change remediation would compare only candidates that satisfy both conditions. Independent access checks would test the predictions and identify gaps in the available evidence. These capabilities remain research proposals. Any eventual execution would require administrator approval and a separate authorized write path. See the [roadmap](ROADMAP.md) for proposed evaluation metrics.
+The [Task 023 lab](../scripts/TASK_023A.md) uses a separate loopback Keycloak and a single-writer in-memory SQLite publication adapter. Its R004 result covers actual role relationships and engine behavior. Production PostgreSQL locking, live permission enforcement after removal and the browser are outside this experiment. See [release verification](../README.md#verification) and [open work](ROADMAP.md).

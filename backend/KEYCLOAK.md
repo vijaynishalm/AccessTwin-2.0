@@ -16,12 +16,13 @@ The backend requires only public metadata. It has no administrator credentials.
    a new **Audience** mapper. Set Included Custom Audience to **accesstwin-api**.
    Enable Add to access token and disable Add to ID token. Use RS256 for access
    token signatures. Issue fresh tokens after mapper changes.
-4. Use an OIDC client with that callback and client ID, the realm issuer below,
-   scope `openid`, response type `code`, state, nonce and a fresh S256 challenge.
-   Exchange the code using the matching verifier. Send only the access token
-   in the Authorization Bearer header. Keep credentials out of URLs and logs.
-   A running callback handler or configured interactive OIDC test client is
-   required. This backend does not implement the browser login.
+4. Register the exact post-logout redirect `http://localhost:5173`. The React
+   dashboard uses scope `openid`, response type `code`, single-use state and a
+   fresh S256 challenge. It exchanges the code with the matching verifier and
+   sends only the access token as a bearer token to the API. The dashboard
+   ignores ID tokens and uses the verified API identity. Logout uses the client
+   ID and origin, so Keycloak may request confirmation. The SPA handles the
+   browser callback. Keep credentials out of URLs and logs.
 
 See the [Keycloak administration guide](https://www.keycloak.org/docs/latest/server_admin/)
 and [JWT best practices](https://www.rfc-editor.org/rfc/rfc8725).
