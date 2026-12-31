@@ -14,8 +14,10 @@ from uuid import UUID, uuid4
 from urllib.parse import parse_qs, urlencode
 
 if __package__:
+    from . import simulation_verification
     from .risk_verification import unique_fields, validate_assessment, validate_hybrid
 else:
+    import simulation_verification
     from risk_verification import unique_fields, validate_assessment, validate_hybrid
 
 ISSUER = "http://localhost:8080/realms/accesstwin-demo-tech/protocol/openid-connect"
@@ -148,12 +150,16 @@ EXPECTED = {
 KNOWN = {"organizations.manage"}.union(*EXPECTED.values())
 
 
-def check(label, path, token, expected, validate=None, *, raw=False, limit=16384):
+def check(label, path, token, expected, validate=None, *, raw=False, limit=16384, payload=None):
     conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=10)
     status = None
     try:
         headers = {} if token is None else {"Authorization": "Bearer " + token}
-        conn.request("GET", path, headers=headers)
+        if payload is None:
+            conn.request("GET", path, headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            conn.request("POST", path, body=json.dumps(payload).encode(), headers=headers)
         with conn.getresponse() as response:
             status = response.status
             ok = status == expected
@@ -331,7 +337,52 @@ def verify_risks(access, own, other, snapshot, graph, id_token, *, hybrid=False)
         lambda body: validate_hybrid(body, rules, graph, tokens)) is not None
 
 
-def verify_graph(access, own, other, snapshot, published_at, inventory, *, risk_id_token=None, hybrid=False):
+def verify_simulation(access, own, other, snapshot, graph_body, role):
+    if own == other:
+        return False
+    try:
+        cases, recommendation, alternative = simulation_verification.plan(
+            json.loads(graph_body, object_pairs_hook=unique_fields), own, snapshot)
+    except Exception:
+        print("Simulation baseline evidence FAIL")
+        return False
+    query = "?" + urlencode({"snapshot_id": snapshot})
+    results = []
+    options = dict(raw=True, limit=8 * 1024 * 1024)
+
+    def denial(message):
+        return lambda body: json.loads(body, object_pairs_hook=unique_fields) == {"detail": message}
+
+    for resource, permission, probes in (
+        ("simulations", "simulations.run", cases),
+        ("recommendations", "remediation.recommend",
+         [({"identity_id": recommendation["identity_id"]}, recommendation)]),
+    ):
+        path = f"{INVENTORY}/{own}/{resource}" + query
+        payload = probes[0][0]
+        results.append(check(f"Unauthenticated {resource}", path, None, 401,
+                             denial("Unauthorized"), payload=payload, **options))
+        results.append(check(f"Other organization {resource}", f"{INVENTORY}/{other}/{resource}" + query,
+                             access, 403, denial("Forbidden"), payload=payload, **options))
+        if permission not in EXPECTED[role]:
+            results.append(check(f"Role denied {resource}", path, access, 403,
+                                 denial("Forbidden"), payload=payload, **options))
+            continue
+        for request, expected in probes:
+            results.append(check(f"Authorized {resource}", path, access, 200,
+                                 lambda body: simulation_verification.validate(body, expected),
+                                 payload=request, **options))
+
+    results.append(check("Published graph unchanged", f"{INVENTORY}/{own}/graph" + query,
+                         access, 200, lambda body: body == graph_body, **options))
+    if all(results) and "simulations.run" in EXPECTED[role]:
+        print(f"Permission differences and unknown safety PASS cases={len(cases)}")
+        print("Alternative access PASS" if alternative else "Alternative access not present")
+    return all(results)
+
+
+def verify_graph(access, own, other, snapshot, published_at, inventory, *,
+                 risk_id_token=None, hybrid=False, simulation_role=None):
     if own == other:
         return False
     path = f"{INVENTORY}/{own}/graph?" + urlencode({"snapshot_id": snapshot})
@@ -352,11 +403,14 @@ def verify_graph(access, own, other, snapshot, published_at, inventory, *, risk_
     denied = check("Other organization graph", f"{INVENTORY}/{other}/graph", access, 403)
     if not repeat or not denied:
         return False
-    return risk_id_token is None or verify_risks(
-        access, own, other, snapshot, json.loads(first), risk_id_token, hybrid=hybrid)
+    if risk_id_token is not None and not verify_risks(
+            access, own, other, snapshot, json.loads(first), risk_id_token, hybrid=hybrid):
+        return False
+    return simulation_role is None or verify_simulation(access, own, other, snapshot, first, simulation_role)
 
 
-def verify_inventory(access, own, other, *, graph=False, risk_id_token=None, hybrid=False):
+def verify_inventory(access, own, other, *, graph=False, risk_id_token=None, hybrid=False,
+                     simulation_role=None):
     if own == other:
         return False
     snapshot = None
@@ -399,10 +453,11 @@ def verify_inventory(access, own, other, *, graph=False, risk_id_token=None, hyb
     if not valid or not all(foreign):
         return False
     return not graph or verify_graph(access, own, other, snapshot, published_at, inventory,
-                                     risk_id_token=risk_id_token, hybrid=hybrid)
+                                     risk_id_token=risk_id_token, hybrid=hybrid, simulation_role=simulation_role)
 
 
-def verify(access, identity, role, other, *, inventory=False, graph=False, risks=False, hybrid=False):
+def verify(access, identity, role, other, *, inventory=False, graph=False, risks=False, hybrid=False,
+           simulation=False):
     own = None
 
     def validate(data):
@@ -438,6 +493,9 @@ def verify(access, identity, role, other, *, inventory=False, graph=False, risks
     ])
     if not all(results):
         return False
+    if simulation:
+        return verify_inventory(access, own, other, graph=True, risk_id_token=identity,
+                                hybrid=True, simulation_role=role)
     if risks or hybrid:
         return verify_inventory(access, own, other, graph=True, risk_id_token=identity, hybrid=hybrid)
     return not (inventory or graph) or verify_inventory(access, own, other, graph=graph)
@@ -455,6 +513,8 @@ def main():
                         help="Verify Task 014 policy 014.1 (includes --graph and --inventory)")
     parser.add_argument("--hybrid", action="store_true",
                         help="Require enabled Task 017 models (includes --risks, --graph and --inventory)")
+    parser.add_argument("--simulation", action="store_true",
+                        help="Verify Task 018 for the selected role (includes --hybrid and all prior checks)")
     args = parser.parse_args()
     stage = "Browser login or callback"
     try:
@@ -467,7 +527,7 @@ def main():
         stage = "Authorization checks"
         return 0 if verify(access, identity, args.role, args.other_organization,
                            inventory=args.inventory, graph=args.graph, risks=args.risks,
-                           hybrid=args.hybrid) else 1
+                           hybrid=args.hybrid, simulation=args.simulation) else 1
     except (Exception, KeyboardInterrupt):
         print(f"{stage} FAIL")
         return 1
